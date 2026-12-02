@@ -10,6 +10,7 @@ import os
 import pickle
 import tempfile
 from collections.abc import Mapping, Sequence
+from functools import reduce
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pyspark.errors import AnalysisException, PySparkException
-from pyspark.sql import Column, DataFrame, Window
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from hypertopos.engine.robust import group_halves, halves, score_groups
@@ -53,6 +54,8 @@ METADATA_SCORED = (
     "hypertopos.scored"  # set on score() results: their entities are not in the calibration
 )
 SPARK_AXES = ("mahal", "current")
+# Arrow bytes of a local table handed to Spark in one piece (see _to_spark).
+_HANDOFF_BYTES = 128 * 1024 * 1024
 
 
 def _sphere_root(df: DataFrame, sphere_root: str | None) -> str:
@@ -243,7 +246,7 @@ def find_anomalies(
     table = result_table(
         entities, calibration, members=True, dimension_ranks=dimension_ranks, scores=scores
     )
-    flat = df.sparkSession.createDataFrame(table.to_pandas())
+    flat = _to_spark(df.sparkSession, table)
     return shape_result(
         flat,
         len(calibration.dims),
@@ -252,6 +255,26 @@ def find_anomalies(
         group_by,
         rank_dims=calibration.dims if dimension_ranks else None,
     )
+
+
+def _to_spark(session: SparkSession, table: pa.Table) -> DataFrame:
+    """``table`` as a Spark DataFrame, handed over in parts of about ``_HANDOFF_BYTES``.
+
+    A session serialises a local table whole, several times its size in driver
+    memory at once; in parts, only one part's worth is in flight. The parts go
+    over as Arrow where the session takes Arrow tables, through pandas otherwise.
+    """
+    rows = max(1, table.num_rows)
+    per_part = max(1, _HANDOFF_BYTES * rows // max(table.nbytes, 1))
+    parts = [table.slice(start, per_part) for start in range(0, rows, per_part)]
+    try:
+        frames = [session.createDataFrame(parts[0])]
+    except TypeError:  # sessions before Spark 4 take pandas, not Arrow
+        frames = [session.createDataFrame(parts[0].to_pandas())]
+        frames += [session.createDataFrame(part.to_pandas()) for part in parts[1:]]
+    else:
+        frames += [session.createDataFrame(part) for part in parts[1:]]
+    return reduce(lambda left, right: left.unionAll(right), frames)
 
 
 def _with_states(entities: pa.Table, frame: DataFrame) -> pa.Table:
@@ -303,7 +326,7 @@ def _with_group_states(
     splits = None
     if moved.any():
         keys = pa.table({KEY: entities[KEY].filter(pa.array(moved)), "t_mid": t_mid[moved]})
-        splits = df.sparkSession.createDataFrame(keys.to_pandas())
+        splits = _to_spark(df.sparkSession, keys)
     entities = _with_states(entities, state_frame(df, plan, split[1], splits))
     if splits is None:
         for c, name in zip(STATE_COLUMNS, GROUP_STATE_COLUMNS, strict=True):

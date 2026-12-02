@@ -24,7 +24,7 @@ The core package is split into a few layers:
 
 - **Model**: sphere, line, pattern, alias, point, edge, polygon, solid, manifest, contract
 - **Storage**: readers, writers, caches, and physical layout handling
-- **Engine**: geometry, anomaly scoring, similarity, drift, forecasting, aggregation (Lance SQL pushdown via `lance_sql_agg`), calibration tracking
+- **Engine**: geometry, anomaly scoring, similarity, drift, forecasting, aggregation (column scans of the Lance datasets via `lance_sql_agg`), calibration tracking
 - **Navigation**: stateful step-by-step movement through the sphere
 - **PassiveScanner**: multi-source batch screening over navigation primitives
 - **Builder**: transforms source data into a complete sphere
@@ -198,8 +198,8 @@ derived sidecar datasets (trajectory index, temporal centroids, contagion stats,
 features, population forecasts), together with the sphere metadata files under `_gds_meta`
 (`sphere.json`: pattern statistics, line version lists). The versions are read before and
 after the metadata; when a writer commits in between, the snapshot is retaken. Every Lance
-read in the storage layer goes through one resolver that applies the pin — scans, the Lance
-SQL pushdowns that large patterns use for anomaly search and aggregation, vector-neighbour
+read in the storage layer goes through one resolver that applies the pin — scans, the column
+scans that large patterns use for anomaly search and aggregation, vector-neighbour
 search, entity-key lookups and temporal history. Points are versioned by directory, and the
 session's manifest records which line version it reads.
 

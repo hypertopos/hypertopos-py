@@ -721,7 +721,13 @@ class GDSReader:
         columns: list[str] | None = None,
         filter: str | None = None,
         sample_size: int | None = None,
+        primary_keys: list[str] | None = None,
     ) -> pa.Table:
+        """Read polygons of a pattern.
+
+        ``primary_keys`` reads the named polygons. ``point_keys`` also returns
+        every polygon that references one of the keys through its edges.
+        """
         lance_path = str(self._base / "geometry" / pattern_id / "data.lance")
         # Use session-pinned Lance version for MVCC isolation.
         pinned = self._pinned_lance_versions.get(pattern_id)
@@ -731,6 +737,7 @@ class GDSReader:
             and filter is None
             and filters is None
             and point_keys is None
+            and primary_keys is None
         ):
             ds = self._open(pattern_id, lance_path)
             n_rows = ds.count_rows()
@@ -754,6 +761,9 @@ class GDSReader:
             if primary_key is not None:
                 escaped_pk = primary_key.replace("'", "''")
                 pk_filter = f"primary_key = '{escaped_pk}'"
+            elif primary_keys is not None:
+                quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in primary_keys)
+                pk_filter = f"primary_key IN ({quoted or "''"})"
             combined = (
                 f"({pk_filter}) AND ({filter})" if pk_filter and filter else pk_filter or filter
             )
@@ -1783,32 +1793,17 @@ class GDSReader:
         """Check if edge table exists for a pattern."""
         return (self._base / "edges" / pattern_id / "data.lance").exists()
 
-    def read_contagion_stats(
-        self,
-        pattern_id: str,
-        primary_keys: list[str] | None = None,
-    ) -> pa.Table | None:
+    def read_contagion_stats(self, pattern_id: str) -> pa.Table | None:
         """Read precomputed per-entity contagion statistics.
 
         Returns None when no precomputed file exists (sphere built before this
         release). The scanner uses this to decide between the precomputed fast
         path and the legacy edge-table-replay fallback.
-
-        When *primary_keys* is provided, the BTREE index on primary_key is used
-        for direct lookups instead of a full table scan.
         """
         lance_path = self._base / "_gds_meta" / "contagion_stats" / f"{pattern_id}.lance"
         if not lance_path.exists():
             return None
-        ds = self._open(None, str(lance_path))
-        if primary_keys is None:
-            return ds.to_table()
-        if not primary_keys:
-            return ds.to_table().slice(0, 0)
-        from hypertopos.engine.lance_sql_agg import _escape_sql_string
-
-        escaped = ", ".join(f"'{_escape_sql_string(k)}'" for k in primary_keys)
-        return ds.scanner(filter=f"primary_key IN ({escaped})").to_table()
+        return self._open(None, str(lance_path)).to_table()
 
     def has_contagion_stats(self, pattern_id: str) -> bool:
         """Check whether a precomputed contagion stats table exists."""

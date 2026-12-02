@@ -7,6 +7,28 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-02
+
+### Added
+
+- `evidence_record(..., range_notes=True)` adds an `at_population_maximum:<dim>` note for every dimension where the entity's value is above every other value of the population that scored it (a top value shared by several entities is not marked). The score stops growing there, so the note marks entities whose evidence can understate how extreme they are. Off by default.
+- `HyperSphere.cleanup_versions(older_than=timedelta(days=1))` and the CLI verb `hypertopos sphere cleanup DIR [--older-than-hours H] [--json]` remove the dataset versions that builds, ingests and recalibrations leave on disk, together with the files only they use, once a newer version superseded them more than `older_than` ago. The latest version of every dataset is always kept, and so is any version that was still the latest within `older_than`; calibration-epoch tags on removed versions no longer keep them. Cleanup is refused while the sphere has a branch or while an open session in the same process has pinned an older version, and never runs on its own. Returns `VersionCleanupReport` (`datasets`, `versions_removed`, `bytes_removed`), exported from `hypertopos`.
+
+### Changed
+
+- `cycle_3` motif enumeration (`score_motif`, `find_high_potential_motifs`) is much faster on accounts with busy counterparties; results are unchanged.
+- `median` / `pct<N>` aggregates are now exact at every pattern size (linear interpolation between the two nearest values, the same as `numpy.percentile`, including NaN for a group that holds a NaN); on large patterns they were approximate before. `find_anomalies` on large patterns returns entities with an equal `delta_norm` in `primary_key` order, so repeated calls and pages agree.
+- Spark `find_anomalies` needs less driver memory: a large result goes back to Spark in parts instead of in one piece, and the result is built with fewer full-size copies. The driver's peak is now about 1.5 GB per million entities (it was about 2.5 GB), and the hand-off no longer runs out of memory on small drivers near `max_entities`. The per-dimension reason shares (`top_reasons`, `explain_anomaly`) are computed several times faster on large populations, with the same values.
+- `find_anomalies` on large patterns answers sooner: it ranks on the norm column first and reads only the keys and polygons it returns, each by its own key; `anomalous_edges` reads its events the same way. `GDSReader.read_geometry` takes `primary_keys=` for such reads; `point_keys=` keeps returning the polygons that reference a key as well.
+- Requires `pylance` 15 (`>=15.0,<16.0`). Spheres written with Lance 14 open and query unchanged, including their scalar indexes.
+
+### Fixed
+
+- `split_recombine` and `bipartite_burst` motifs (`score_motif`, `find_high_potential_motifs`) are no longer missed when the seed has later ordinary edges: after the window that ends at the seed's last edge, the window of `time_window_hours` with the most distinct counterparties in its history is tried.
+- `bipartite_burst` finds a complete K_{k,m} among the seed's counterparties of a window even when the seed also dealt with other counterparties in that window; before, one such edge hid the burst. Edges of the other parties count up to one window after the seed's window; before, any later edge counted.
+- concepts.md states the `split_recombine` time order as the library applies it: each intermediary's recombine follows its own split by at most one window.
+- A filtered metric aggregate over a large event pattern failed with an error when a filter key contained a backslash or a control character; any key text is accepted now.
+
 ## [0.12.0] — 2026-11-12
 
 ### Added

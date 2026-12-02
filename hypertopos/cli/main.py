@@ -214,6 +214,29 @@ def main() -> None:
         help="Emit machine-readable JSON on stdout",
     )
 
+    scleanup_p = sphere_sub.add_parser(
+        "cleanup",
+        help="Remove old dataset versions (keeps the latest of each dataset)",
+    )
+    scleanup_p.add_argument("path", help="Path to a built sphere directory")
+    scleanup_p.add_argument(
+        "--older-than-hours",
+        type=float,
+        default=24.0,
+        metavar="H",
+        help=(
+            "Remove versions superseded more than H hours ago (default: 24). A session "
+            "another process has open keeps working as long as it refreshes within H "
+            "hours after each write"
+        ),
+    )
+    scleanup_p.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON on stdout",
+    )
+
     args = parser.parse_args()
 
     if args.command == "build":
@@ -277,6 +300,10 @@ def main() -> None:
             from hypertopos.cli.sphere_ops import run_sphere_branch
 
             run_sphere_branch(args.path, args.action, args.name, args.purpose, args.as_json)
+        elif args.sphere_command == "cleanup":
+            from hypertopos.cli.sphere_ops import run_sphere_cleanup
+
+            run_sphere_cleanup(args.path, args.older_than_hours, args.as_json)
         else:
             sphere_p.print_help()
             sys.exit(1)

@@ -7,9 +7,10 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -227,8 +228,16 @@ def _densest_window(
         # The whole history fits in one window.
         return sorted({k for k in keys if k != seed})
     events = sorted((ts, k) for k, ts in zip(keys, timestamps, strict=True) if k != seed)
+    span = _densest_span(events, window_sec)
+    if span is None:
+        return []
+    return sorted({k for _, k in events[span[0] : span[1] + 1]})
+
+
+def _densest_span(events: list[tuple[float, Any]], window_sec: float) -> tuple[int, int] | None:
+    """Index range of the window with the most distinct keys; ``events`` are sorted by time."""
     counts: dict[Any, int] = {}
-    best: tuple[int, int] = (0, 0)
+    best: tuple[int, int] | None = None
     best_len = 0
     lo = 0
     for hi, (ts, key) in enumerate(events):
@@ -239,11 +248,70 @@ def _densest_window(
             if not counts[old]:
                 del counts[old]
             lo += 1
-        if len(counts) >= best_len and counts:
+        if len(counts) >= best_len:
             best, best_len = (lo, hi), len(counts)
-    if not best_len:
+    return best
+
+
+def _window_ends(
+    keys: list[Any], timestamps: list[float], window_sec: float, seed: str
+) -> list[float]:
+    """End times of the windows a motif of ``seed`` is looked for in.
+
+    The window that ends at the seed's last edge comes first; when the window
+    with the most distinct counterparties ends earlier, it follows, so a motif
+    that later ordinary edges moved out of the last window is still found.
+    """
+    if not timestamps:
         return []
-    return sorted({k for _, k in events[best[0] : best[1] + 1]})
+    last = max(timestamps)
+    if last - min(timestamps) <= window_sec:
+        return [last]
+    events = sorted((ts, k) for k, ts in zip(keys, timestamps, strict=True) if k != seed)
+    span = _densest_span(events, window_sec)
+    if span is None or events[span[1]][0] == last:
+        return [last]
+    return [last, events[span[1]][0]]
+
+
+_BICLIQUE_PIVOTS = 16
+
+
+def _biclique_core(
+    seed: str, near_per_far: dict[str, set[str]], min_near: int, min_far: int
+) -> tuple[list[str], list[str]] | None:
+    """Largest complete bipartite core among the seed's counterparties of one window.
+
+    ``near_per_far`` maps each counterparty of the seed (the far side) to the
+    keys on the seed's side that reach it. Returns the near keys (the seed
+    among them) and the far keys they all reach, or None. Counterparties the
+    other near keys do not share are left out, so unrelated traffic of the
+    seed in the same window does not hide the core. Greedy: each of the
+    ``_BICLIQUE_PIVOTS`` peers with the most shared counterparties starts a core.
+    """
+    reach_count = Counter(chain.from_iterable(near_per_far.values()))
+    reach_count.pop(seed, None)
+    eligible = {near for near, count in reach_count.items() if count >= min_far}
+    if len(eligible) + 1 < min_near:
+        return None
+    peers: dict[str, set[str]] = {}
+    for far, reaching in near_per_far.items():
+        for near in reaching & eligible:
+            peers.setdefault(near, set()).add(far)
+    by_size = sorted(peers, key=lambda near: (-len(peers[near]), near))
+    best: tuple[list[str], list[str]] | None = None
+    for pivot in by_size[:_BICLIQUE_PIVOTS]:
+        fars = set(peers[pivot])
+        nears = [seed, pivot]
+        for near in sorted(by_size, key=lambda near: (-len(peers[near] & fars), near)):
+            if near != pivot and len(fars & peers[near]) >= min_far:
+                fars &= peers[near]
+                nears.append(near)
+        if len(nears) >= min_near and (
+            best is None or (len(nears), len(fars)) > (len(best[0]), len(best[1]))
+        ):
+            best = (sorted(nears), sorted(fars))
+    return best
 
 
 def _population_drift(
@@ -1871,7 +1939,7 @@ class GDSNavigator:
                 full_geo = self._storage.read_geometry(
                     pattern_id,
                     version,
-                    point_keys=sub_keys,
+                    primary_keys=sub_keys,
                     columns=light_cols,
                 )
                 if calibrated:
@@ -4912,7 +4980,7 @@ class GDSNavigator:
             geo = self._storage.read_geometry(
                 pattern_id,
                 version,
-                point_keys=event_keys,
+                primary_keys=event_keys,
                 columns=["primary_key", "delta_norm", "is_anomaly", "score_rank_pct"],
             )
             geo_map: dict[str, dict[str, Any]] = {}
@@ -6176,91 +6244,53 @@ class GDSNavigator:
         """Adjacency-path diamond enumerator; mirrors _enumerate_split_recombine."""
         if direction not in ("forward", "backward"):
             return []
-        if direction == "forward":
-            out_edges = adj.neighbors_out(seed)
-            if not out_edges:
-                return []
-            max_ts = max(ts for (_n, ts, *_r) in out_edges)
-            latest_split_in: dict[str, float] = {}
-            for m, ts, *_r in out_edges:
-                if m == seed or ts < max_ts - window_sec:
+        forward = direction == "forward"
+        seed_edges = adj.neighbors_out(seed) if forward else adj.neighbors_in(seed)
+        ends = _window_ends(
+            [m for m, *_r in seed_edges], [ts for _m, ts, *_r in seed_edges], window_sec, seed
+        )
+        for window_end in ends:
+            # Per intermediary: the latest split (forward) or the earliest recombine (backward).
+            leg_ts: dict[str, float] = {}
+            for m, ts, *_r in seed_edges:
+                if m == seed or ts < window_end - window_sec or ts > window_end:
                     continue
-                if ts > latest_split_in.get(m, float("-inf")):
-                    latest_split_in[m] = ts
-            if len(latest_split_in) < min_k:
-                return []
-            sink_to_inter: dict[str, set[str]] = {}
-            for m, s_in_ts in latest_split_in.items():
-                for d, t, *_r in adj.neighbors_out(m):
-                    if d in (seed, m):
+                if m not in leg_ts or (ts > leg_ts[m]) == forward:
+                    leg_ts[m] = ts
+            if len(leg_ts) < min_k:
+                continue
+            far_to_inter: dict[str, set[str]] = {}
+            for m, m_ts in leg_ts.items():
+                for far, t, *_r in adj.neighbors_out(m) if forward else adj.neighbors_in(m):
+                    if far in (seed, m):
                         continue
-                    if t <= s_in_ts or t - s_in_ts > window_sec:
+                    gap = t - m_ts if forward else m_ts - t
+                    if gap <= 0 or gap > window_sec:
                         continue
-                    sink_to_inter.setdefault(d, set()).add(m)
-            best_sink: str | None = None
+                    far_to_inter.setdefault(far, set()).add(m)
+            best_far: str | None = None
             best_inter: set[str] = set()
-            for d, inter in sorted(sink_to_inter.items()):
+            for far, inter in sorted(far_to_inter.items()):
                 if len(inter) >= min_k and len(inter) > len(best_inter):
-                    best_sink, best_inter = d, inter
-            if best_sink is None:
-                return []
+                    best_far, best_inter = far, inter
+            if best_far is None:
+                continue
+            source, sink = (seed, best_far) if forward else (best_far, seed)
             inter_sorted = sorted(best_inter)
-            edges = [(seed, m) for m in inter_sorted] + [(m, best_sink) for m in inter_sorted]
+            edges = [(source, m) for m in inter_sorted] + [(m, sink) for m in inter_sorted]
             return [
                 {
                     "motif_type": "split_recombine",
-                    "direction": "forward",
+                    "direction": direction,
                     "seed": seed,
-                    "source": seed,
-                    "sink": best_sink,
+                    "source": source,
+                    "sink": sink,
                     "k": len(inter_sorted),
                     "intermediaries": inter_sorted,
                     "edges": edges,
                 }
             ]
-
-        # direction == "backward"
-        in_edges = adj.neighbors_in(seed)
-        if not in_edges:
-            return []
-        max_ts = max(ts for (_n, ts, *_r) in in_edges)
-        earliest_recomb_out: dict[str, float] = {}
-        for m, ts, *_r in in_edges:
-            if m == seed or ts < max_ts - window_sec:
-                continue
-            if ts < earliest_recomb_out.get(m, float("inf")):
-                earliest_recomb_out[m] = ts
-        if len(earliest_recomb_out) < min_k:
-            return []
-        source_to_inter: dict[str, set[str]] = {}
-        for m, r_out_ts in earliest_recomb_out.items():
-            for s, t, *_r in adj.neighbors_in(m):
-                if s in (seed, m):
-                    continue
-                if t >= r_out_ts or r_out_ts - t > window_sec:
-                    continue
-                source_to_inter.setdefault(s, set()).add(m)
-        best_source: str | None = None
-        best_inter = set()
-        for s, inter in sorted(source_to_inter.items()):
-            if len(inter) >= min_k and len(inter) > len(best_inter):
-                best_source, best_inter = s, inter
-        if best_source is None:
-            return []
-        inter_sorted = sorted(best_inter)
-        edges = [(best_source, m) for m in inter_sorted] + [(m, seed) for m in inter_sorted]
-        return [
-            {
-                "motif_type": "split_recombine",
-                "direction": "backward",
-                "seed": seed,
-                "source": best_source,
-                "sink": seed,
-                "k": len(inter_sorted),
-                "intermediaries": inter_sorted,
-                "edges": edges,
-            }
-        ]
+        return []
 
     @staticmethod
     def _enum_bipartite_burst_via_adj(
@@ -6279,57 +6309,45 @@ class GDSNavigator:
 
         Nested helpers (_try_source_inner / _try_sink_inner) receive the
         per-column dict windows produced by `neighbors_out_window` /
-        `neighbors_in_window` so no second adj lookup is needed.  Inner logic
-        iterates `zip(keys, timestamps)` instead of unpacking 4-tuples — the
-        `amount` and `event_key` columns are not consumed at this layer and
-        skipping their materialization is the C1 win.  Small-set-first
-        intersection ordering is preserved.
+        `neighbors_in_window` so no second adj lookup is needed.  The other
+        parties' neighbours are fetched key column only, already cut to
+        `[window_min, max_ts + window_sec]`, one set per party.
+
+        Each side is tried in the windows of `_window_ends`; edges of the other
+        parties count up to one window after the seed's window ends.
         """
 
         def _try_source_inner(
             seed_: str,
             out_window_: dict[str, list[Any]],
+            max_ts: float,
         ) -> dict[str, Any] | None:
             timestamps = out_window_["timestamp"]
-            if not timestamps:
-                return None
             to_keys = out_window_["to_key"]
-            max_ts = max(timestamps)
+            window_min = max_ts - window_sec
             sinks = sorted(
                 {
                     d
                     for d, ts in zip(to_keys, timestamps, strict=True)
-                    if d != seed_ and ts >= max_ts - window_sec
+                    if d != seed_ and window_min <= ts <= max_ts
                 }
             )
             if len(sinks) < min_m:
                 return None
             sources_per_sink: dict[str, set[str]] = {}
-            window_min = max_ts - window_sec
             for d in sinks:
-                nbr = adj.neighbors_in_window(d, ts_min=window_min, columns=("from_key",))
-                for f in nbr["from_key"]:
-                    if f == d:
-                        continue
-                    sources_per_sink.setdefault(d, set()).add(f)
-            sinks = [d for d in sinks if d in sources_per_sink]
-            if len(sinks) < min_m:
+                reaching = set(
+                    adj.neighbors_in_window(
+                        d, ts_min=window_min, ts_max=max_ts + window_sec, columns=("from_key",)
+                    )["from_key"]
+                )
+                reaching.discard(d)
+                if reaching:
+                    sources_per_sink[d] = reaching
+            core = _biclique_core(seed_, sources_per_sink, min_k, min_m)
+            if core is None:
                 return None
-            sinks_by_size = sorted(sinks, key=lambda d: len(sources_per_sink[d]))
-            common = set(sources_per_sink[sinks_by_size[0]])
-            for d in sinks_by_size[1:]:
-                common &= sources_per_sink[d]
-                if len(common) < min_k:
-                    break
-            if seed_ not in common:
-                return None
-            if len(common) < min_k:
-                return None
-            sources_sorted = sorted(common)
-            sources_set = set(sources_sorted)
-            sinks_final = [d for d in sorted(sinks) if sources_set <= sources_per_sink[d]]
-            if len(sinks_final) < min_m:
-                return None
+            sources_sorted, sinks_final = core
             edges = [(s, d) for s in sources_sorted for d in sinks_final]
             return {
                 "motif_type": "bipartite_burst",
@@ -6344,47 +6362,34 @@ class GDSNavigator:
         def _try_sink_inner(
             seed_: str,
             in_window_: dict[str, list[Any]],
+            max_ts: float,
         ) -> dict[str, Any] | None:
             timestamps = in_window_["timestamp"]
-            if not timestamps:
-                return None
             from_keys = in_window_["from_key"]
-            max_ts = max(timestamps)
+            window_min = max_ts - window_sec
             sources = sorted(
                 {
                     f
                     for f, ts in zip(from_keys, timestamps, strict=True)
-                    if f != seed_ and ts >= max_ts - window_sec
+                    if f != seed_ and window_min <= ts <= max_ts
                 }
             )
             if len(sources) < min_k:
                 return None
             sinks_per_source: dict[str, set[str]] = {}
-            window_min = max_ts - window_sec
             for s in sources:
-                nbr = adj.neighbors_out_window(s, ts_min=window_min, columns=("to_key",))
-                for d in nbr["to_key"]:
-                    if d == s:
-                        continue
-                    sinks_per_source.setdefault(s, set()).add(d)
-            sources = [s for s in sources if s in sinks_per_source]
-            if len(sources) < min_k:
+                reached = set(
+                    adj.neighbors_out_window(
+                        s, ts_min=window_min, ts_max=max_ts + window_sec, columns=("to_key",)
+                    )["to_key"]
+                )
+                reached.discard(s)
+                if reached:
+                    sinks_per_source[s] = reached
+            core = _biclique_core(seed_, sinks_per_source, min_m, min_k)
+            if core is None:
                 return None
-            sources_by_size = sorted(sources, key=lambda s: len(sinks_per_source[s]))
-            common = set(sinks_per_source[sources_by_size[0]])
-            for s in sources_by_size[1:]:
-                common &= sinks_per_source[s]
-                if len(common) < min_m:
-                    break
-            if seed_ not in common:
-                return None
-            if len(common) < min_m:
-                return None
-            sinks_sorted = sorted(common)
-            sinks_set = set(sinks_sorted)
-            sources_final = [s for s in sorted(sources) if sinks_set <= sinks_per_source[s]]
-            if len(sources_final) < min_k:
-                return None
+            sinks_sorted, sources_final = core
             edges = [(s, d) for s in sources_final for d in sinks_sorted]
             return {
                 "motif_type": "bipartite_burst",
@@ -6406,16 +6411,16 @@ class GDSNavigator:
         distinct_out = len({t for t in out_to_keys if t != seed})
         distinct_in = len({f for f in in_from_keys if f != seed})
 
-        candidates: list[Any] = []
         if distinct_out >= min_m:
-            candidates.append(lambda: _try_source_inner(seed, out_window))
+            for end in _window_ends(out_to_keys, out_window["timestamp"], window_sec, seed):
+                hit = _try_source_inner(seed, out_window, end)
+                if hit is not None:
+                    return [hit]
         if distinct_in >= min_k:
-            candidates.append(lambda: _try_sink_inner(seed, in_window))
-
-        for fn in candidates:
-            hit = fn()
-            if hit is not None:
-                return [hit]
+            for end in _window_ends(in_from_keys, in_window["timestamp"], window_sec, seed):
+                hit = _try_sink_inner(seed, in_window, end)
+                if hit is not None:
+                    return [hit]
         return []
 
     @staticmethod
@@ -6465,23 +6470,20 @@ class GDSNavigator:
         for b, ts, *_r in out_from_seed:
             if b != seed:
                 seed_to_b[b].append(ts)
-        # Pre-filter: keep only b-nodes that have at least one out-neighbor already
-        # pointing back to seed.  Computed once outside the loop — O(|in(seed)|) build,
-        # then O(|out(b)|) per b vs O(|out(b)| × |in(seed)|) inside.
-        seed_in_set = {f for (f, *_r) in adj.neighbors_in(seed) if f != seed}
-        seed_to_b = {
-            b: ts_list
-            for b, ts_list in seed_to_b.items()
-            if any(c in seed_in_set for (c, *_r) in adj.neighbors_out(b))
-        }
+        # Closing edges c -> seed, read once from the seed's in-edges: a c that
+        # never pays the seed is skipped without reading its out-edges.
+        closing_of: dict[str, list[float]] = defaultdict(list)
+        for c, ts, *_r in adj.neighbors_in(seed):
+            if c != seed:
+                closing_of[c].append(ts)
+        if not closing_of:
+            return []
         triads: list[dict[str, Any]] = []
         for b, ts_ab_list in seed_to_b.items():
             for c, ts_bc, *_r in adj.neighbors_out(b):
-                if c in (seed, b):
+                if c == b or c not in closing_of:
                     continue
-                closing = [ts for (x, ts, *_r) in adj.neighbors_out(c) if x == seed]
-                if not closing:
-                    continue
+                closing = closing_of[c]
                 best: tuple[float, float, float] | None = None
                 for t_ab in ts_ab_list:
                     if ts_bc <= t_ab:
@@ -8359,6 +8361,24 @@ class GDSNavigator:
         except _NAVIGATION_RECOVERABLE_ERRORS:
             return "continuous"
 
+    def geometry_mode(self, pattern_id: str) -> str:
+        """Binary, continuous or mixed geometry of a pattern (see
+        ``sphere_overview``); sampled once per pattern version.
+        """
+        version = self._resolve_version(pattern_id)
+        cache = self._geometry_modes()
+        if (pattern_id, version) not in cache:
+            stats = self._storage.read_geometry_stats(pattern_id, version)
+            total = (
+                stats["total_entities"] if stats else self._storage.count_geometry_rows(pattern_id)
+            )
+            cache[(pattern_id, version)] = self._detect_geometry_mode(pattern_id, version, total)
+        return cache[(pattern_id, version)]
+
+    def _geometry_modes(self) -> dict[tuple[str, int], str]:
+        cache: dict[tuple[str, int], str] = vars(self).setdefault("_geometry_mode_cache", {})
+        return cache
+
     def sphere_overview(self, pattern_id: str | None = None) -> list[dict[str, Any]]:
         """Return population-level summary for one or all patterns.
 
@@ -8390,7 +8410,10 @@ class GDSNavigator:
                 "is_anomaly" if _uses_calibrated_score(pattern) else "delta_norm_scan"
             )
             calibration_health = _classify_calibration_health(anomaly_rate, total)
-            geometry_mode = self._detect_geometry_mode(pid, version, total)
+            modes = self._geometry_modes()
+            if (pid, version) not in modes:
+                modes[(pid, version)] = self._detect_geometry_mode(pid, version, total)
+            geometry_mode = modes[(pid, version)]
             entry: dict[str, Any] = {
                 "pattern_id": pid,
                 "pattern_type": pattern.pattern_type,

@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 from pyspark.sql import DataFrame
+from scipy.special import ndtr
 
 import hypertopos
 from hypertopos.engine.robust import attribute, min_reference_size
@@ -24,6 +25,7 @@ def evidence_record(
     entities: Sequence[str] | None = None,
     top_n: int = 50,
     events: DataFrame | None = None,
+    range_notes: bool = False,
 ) -> DataFrame:
     """Everything behind an entity's verdict in one row: the evidence, its limits, its source.
 
@@ -32,6 +34,12 @@ def evidence_record(
         entities: Entity keys; default is the ``top_n`` highest scores.
         top_n: How many of the highest-scoring entities, when ``entities`` is None.
         events: For a ``score`` result, the events it scored (as for ``explain``).
+        range_notes: Add an ``at_population_maximum:<dim>`` note for every
+            dimension where the entity's value is above every other value of
+            the population that scored it (a top value shared by several
+            entities is not marked). The score stops growing there: a value
+            far above the population counts like one at its top, so the
+            entity's evidence can understate how extreme it is.
 
     Returns:
         One row per entity, in the order of ``entities`` when given, otherwise by
@@ -57,6 +65,7 @@ def evidence_record(
           is too small for any of its entities to reach the threshold;
           ``scope_pooled`` / ``scope_global``: with ``score_per_group``, it was
           scored against the pool of small groups or the whole population;
+          with ``range_notes=True`` also ``at_population_maximum:<dim>``;
         - where the verdict comes from: ``reference_size`` (entities in the
           population that scored it), ``percentile``, ``score_axes``,
           ``window_days``, ``calibration`` (the fingerprint ``sphere_of`` shows)
@@ -107,6 +116,11 @@ def evidence_record(
             notes.append("reference_cannot_flag")
         if calibration.score_per_group and row["calibration_scope"] in ("pooled", "global"):
             notes.append(f"scope_{row['calibration_scope']}")
+        if range_notes:
+            level = ndtr(evidence.delta[i] + ref.lw_location)
+            # delta is stored in single precision, so the top level comes back within ~1e-9
+            at_top = np.flatnonzero(level >= ref.cdf_levels[-1] - 1e-8)
+            notes += [f"at_population_maximum:{calibration.dims[j]}" for j in at_top]
         rows.append(
             (
                 names[i],

@@ -1183,6 +1183,20 @@ class TestSphereOverviewGeometryMode:
         result = nav.sphere_overview()
         assert result[0]["geometry_mode"] == "continuous"
 
+    def test_geometry_mode_samples_a_pattern_once(self):
+        """geometry_mode() matches sphere_overview and samples the geometry once."""
+        rng = np.random.default_rng(42)
+        raw = rng.integers(0, 2, size=(50, 4)).astype(np.float32)
+        nav = _make_navigator(geo_stats=_GEO_STATS_DEFAULT)
+        nav._storage.read_geometry.return_value = _make_delta_table(raw)
+        pid = nav.sphere_overview()[0]["pattern_id"]
+        assert nav.geometry_mode(pid) == "binary"
+        assert nav.geometry_mode(pid) == "binary"
+        sampled = [
+            c for c in nav._storage.read_geometry.call_args_list if c.kwargs.get("sample_size")
+        ]
+        assert len(sampled) == 1
+
 
 # ---------------------------------------------------------------------------
 # _compute_event_rate_divergence

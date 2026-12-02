@@ -80,3 +80,24 @@ def test_repeated_builds_identical_and_time_ordered() -> None:
             vals = pc.list_flatten(ts).to_numpy()
             parents = pc.list_parent_indices(ts).to_numpy()
             assert not ((np.diff(vals) < 0) & (np.diff(parents) == 0)).any()
+
+
+def test_window_reads_take_an_inclusive_upper_bound() -> None:
+    table = _edge_table(n=600, n_keys=8, n_chunks=2)
+    adj = AdjacencyIndex._from_table(table)
+    rows = table.to_pylist()
+    stamps = {r["timestamp"] for r in rows}
+    assert {10.0, 20.0} <= stamps
+    assert min(stamps) < 10.0 and max(stamps) > 20.0
+    for key in sorted({r["from_key"] for r in rows}):
+        got = adj.neighbors_out_window(key, ts_min=10.0, ts_max=20.0, columns=("event_key",))
+        want = [
+            r["event_key"] for r in rows if r["from_key"] == key and 10.0 <= r["timestamp"] <= 20.0
+        ]
+        assert sorted(got["event_key"]) == sorted(want)
+    for key in sorted({r["to_key"] for r in rows}):
+        got = adj.neighbors_in_window(key, ts_min=10.0, ts_max=20.0, columns=("event_key",))
+        want = [
+            r["event_key"] for r in rows if r["to_key"] == key and 10.0 <= r["timestamp"] <= 20.0
+        ]
+        assert sorted(got["event_key"]) == sorted(want)

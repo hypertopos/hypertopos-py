@@ -16,11 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import lance
+import numpy as np
 import pyarrow as pa
 import pytest
 
 from hypertopos.engine.lance_sql_agg import (
-    _escape_sql_string,
     _validate_sql_identifier,
     aggregate_count,
     aggregate_filtered_metric,
@@ -90,7 +90,7 @@ def _basic_ctx_table() -> pa.Table:
     )
 
 
-# ── _escape_sql_string ────────────────────────────────────────────────
+# ── _line_positions ────────────────────────────────────────────────
 
 
 class TestLinePositions:
@@ -99,35 +99,6 @@ class TestLinePositions:
         from hypertopos.engine.lance_sql_agg import _line_positions
 
         assert _line_positions(pat, "anything") == []
-
-    def test_unicode_key_escaping(self):
-        assert _escape_sql_string("Müller") == "Müller"
-        assert _escape_sql_string("日本語") == "日本語"
-
-
-class TestEscapeSqlString:
-    def test_doubles_single_quote(self):
-        assert _escape_sql_string("O'Brien") == "O''Brien"
-
-    def test_passes_alnum_and_punctuation(self):
-        assert _escape_sql_string("ACCT-001.AB:42") == "ACCT-001.AB:42"
-
-    def test_rejects_backslash(self):
-        with pytest.raises(ValueError, match="backslash"):
-            _escape_sql_string("a\\b")
-
-    def test_rejects_nul(self):
-        with pytest.raises(ValueError, match="control character"):
-            _escape_sql_string("a\x00b")
-
-    def test_rejects_other_control_chars(self):
-        for ch in ("\x01", "\n", "\t", "\x7f"):
-            with pytest.raises(ValueError, match="control character"):
-                _escape_sql_string(f"a{ch}b")
-
-    def test_rejects_non_str(self):
-        with pytest.raises(TypeError):
-            _escape_sql_string(42)  # type: ignore[arg-type]
 
 
 # ── _validate_sql_identifier ──────────────────────────────────────────
@@ -681,3 +652,273 @@ class TestFindAnomalies:
         result = find_anomalies(p, threshold=2.5, top_n=2, offset=5)
         assert result["total_found"] == 2
         assert result["keys"] == []
+
+
+# ── scanner-based reads: exact results, any key text, stable order ─────
+
+
+class TestExactPercentile:
+    def test_matches_numpy_on_small_group(self, tmp_path):
+        geo_path = _write_geo(tmp_path, _basic_geo_table())
+        ctx_path = _write_ctx(tmp_path, _basic_ctx_table())
+        metrics, counts = aggregate_percentile(
+            geo_path, ctx_path, _accounts_pattern(), "accounts", "amount", percentile=0.5
+        )
+        assert metrics == {"A": 35.0, "B": 15.0, "C": 25.0}
+        assert counts == {"A": 4, "B": 2, "C": 2}
+
+    def test_matches_numpy_on_skewed_groups(self, tmp_path):
+        rng = np.random.default_rng(7)
+        n = 6000
+        senders = rng.choice(["A", "B", "C"], size=n, p=[0.7, 0.25, 0.05])
+        amounts = rng.lognormal(mean=8.0, sigma=2.0, size=n)
+        geo_path = _write_geo(
+            tmp_path,
+            pa.table(
+                {
+                    "primary_key": [f"t{i}" for i in range(n)],
+                    "entity_keys": pa.array(
+                        [[s, "Z", "USD"] for s in senders], type=pa.list_(pa.string())
+                    ),
+                }
+            ),
+        )
+        ctx_path = _write_ctx(
+            tmp_path,
+            pa.table({"primary_key": [f"t{i}" for i in range(n)], "amount": amounts}),
+        )
+        metrics, counts = aggregate_percentile(
+            geo_path, ctx_path, _accounts_pattern(), "accounts", "amount", percentile=0.9
+        )
+        for key in ("A", "B", "C"):
+            group = amounts[senders == key]
+            assert counts[key] == len(group)
+            assert metrics[key] == pytest.approx(float(np.percentile(group, 90)), rel=1e-12)
+        assert metrics["Z"] == pytest.approx(float(np.percentile(amounts, 90)), rel=1e-12)
+
+    def test_a_group_holding_nan_gives_nan_like_numpy(self, tmp_path):
+        keys = ["t1", "t2", "t3", "t4", "t5", "t6"]
+        pairs = [["A", "B", "USD"]] * 4 + [["C", "D", "USD"]] * 2
+        geo_path = _write_geo(
+            tmp_path,
+            pa.table(
+                {"primary_key": keys, "entity_keys": pa.array(pairs, type=pa.list_(pa.string()))}
+            ),
+        )
+        ctx_path = _write_ctx(
+            tmp_path,
+            pa.table({"primary_key": keys, "amount": [1.0, 2.0, 3.0, float("nan"), 5.0, 7.0]}),
+        )
+        for percentile in (0.0, 0.5, 1.0):
+            metrics, counts = aggregate_percentile(
+                geo_path, ctx_path, _accounts_pattern(), "accounts", "amount", percentile=percentile
+            )
+            assert np.isnan(metrics["A"])
+            assert np.isnan(metrics["B"])
+            assert metrics["C"] == float(np.percentile([5.0, 7.0], percentile * 100))
+            assert counts == {"A": 4, "B": 4, "C": 2, "D": 2}
+
+    def test_matches_numpy_past_one_scan_batch(self, tmp_path):
+        rng = np.random.default_rng(11)
+        n = 150_000
+        senders = rng.choice(["A", "B"], size=n, p=[0.9, 0.1])
+        amounts = rng.lognormal(mean=5.0, sigma=1.5, size=n)
+        keys = pa.array(np.char.add("t", np.arange(n).astype(str)))
+        geo_path = _write_geo(
+            tmp_path,
+            pa.table(
+                {
+                    "primary_key": keys,
+                    "entity_keys": pa.array(
+                        [[s, "Z", "USD"] for s in senders], type=pa.list_(pa.string())
+                    ),
+                }
+            ),
+        )
+        ctx_path = _write_ctx(tmp_path, pa.table({"primary_key": keys, "amount": amounts}))
+        metrics, counts = aggregate_percentile(
+            geo_path, ctx_path, _accounts_pattern(), "accounts", "amount", percentile=0.25
+        )
+        for key in ("A", "B"):
+            group = amounts[senders == key]
+            assert counts[key] == len(group)
+            assert metrics[key] == pytest.approx(float(np.percentile(group, 25)), rel=1e-12)
+        assert counts["Z"] == n
+
+
+class TestKeysWithAnyText:
+    def test_filter_key_with_backslash_quote_and_control_char(self, tmp_path):
+        odd = "a\b'c\td"
+        geo_path = _write_geo(
+            tmp_path,
+            pa.table(
+                {
+                    "primary_key": ["t1", "t2", "t3"],
+                    "entity_keys": pa.array(
+                        [[odd, "B", "USD"], ["B", "C", "EUR"], ["C", odd, "USD"]],
+                        type=pa.list_(pa.string()),
+                    ),
+                }
+            ),
+        )
+        ctx_path = _write_ctx(
+            tmp_path,
+            pa.table({"primary_key": ["t1", "t2", "t3"], "amount": [10.0, 20.0, 30.0]}),
+        )
+        metrics, counts = aggregate_filtered_metric(
+            geo_path,
+            ctx_path,
+            _accounts_pattern(),
+            "accounts",
+            "amount",
+            "sum",
+            resolved_filters=[("accounts", {odd})],
+            event_line_id="transactions",
+        )
+        assert metrics == {odd: 40.0, "B": 10.0, "C": 30.0}
+        assert counts == {odd: 2, "B": 1, "C": 1}
+
+    def test_filter_on_event_line_and_relation_line(self, tmp_path):
+        geo_path = _write_geo(tmp_path, _basic_geo_table())
+        ctx_path = _write_ctx(tmp_path, _basic_ctx_table())
+        metrics, counts = aggregate_filtered_metric(
+            geo_path,
+            ctx_path,
+            _accounts_pattern(),
+            "accounts",
+            "amount",
+            "sum",
+            resolved_filters=[("transactions", {"t1", "t2", "t4"}), ("currencies", {"USD"})],
+            event_line_id="transactions",
+        )
+        assert metrics == {"A": 90.0, "B": 10.0}
+        assert counts == {"A": 3, "B": 1}
+
+
+class TestShortEntityKeys:
+    def test_missing_slot_counts_as_no_key(self, tmp_path):
+        geo_path = _write_geo(
+            tmp_path,
+            pa.table(
+                {
+                    "primary_key": ["t1", "t2", "t3"],
+                    "entity_keys": pa.array(
+                        [["A", "B", "USD"], ["A"], None], type=pa.list_(pa.string())
+                    ),
+                }
+            ),
+        )
+        assert aggregate_count(geo_path, _accounts_pattern(), "accounts") == {"A": 2, "B": 1}
+
+
+class TestFindAnomaliesTieOrder:
+    def test_equal_norms_are_ordered_by_key(self, tmp_path):
+        p = str(tmp_path / "g.lance")
+        keys = [f"k{i:03d}" for i in range(200)]
+        lance.write_dataset(
+            pa.table({"primary_key": keys[::-1], "delta_norm": [5.0] * 200}),
+            p,
+            data_storage_version="2.2",
+        )
+        result = find_anomalies(p, threshold=2.5, top_n=3, offset=2)
+        assert result["keys"] == ["k002", "k003", "k004"]
+        assert result["total_found"] == 200
+
+
+class TestFindAnomaliesFloat32Columns:
+    def test_threshold_that_float32_cannot_hold_exactly(self, tmp_path):
+        p = str(tmp_path / "g.lance")
+        norms = np.array([0.1, 0.2, 0.3, 0.05], dtype=np.float32)
+        confidence = np.array([0.3, 0.2, 0.9, 0.9], dtype=np.float32)
+        lance.write_dataset(
+            pa.table(
+                {
+                    "primary_key": ["A", "B", "C", "D"],
+                    "delta_norm": norms,
+                    "anomaly_confidence": confidence,
+                }
+            ),
+            p,
+            data_storage_version="2.2",
+        )
+        # float32 0.1 sits just above float64 0.1, so "A" passes 0.1 ...
+        result = find_anomalies(p, threshold=0.1, top_n=5)
+        assert result["keys"] == ["C", "B", "A"]
+        # ... and fails a bound a hair above its own value.
+        result = find_anomalies(p, threshold=float(norms[0]) + 1e-12, top_n=5)
+        assert result["keys"] == ["C", "B"]
+        assert result["total_found"] == 2
+        result = find_anomalies(p, threshold=float(norms[0]), top_n=5, min_confidence=0.3)
+        assert result["keys"] == ["C", "A"]
+
+
+class _KeyReadSpy:
+    """A dataset that records how many rows each scan of ``primary_key`` returned."""
+
+    def __init__(self, ds):
+        self._ds = ds
+        self.key_rows: list[int] = []
+
+    def __getattr__(self, name):
+        return getattr(self._ds, name)
+
+    def scanner(self, **kwargs):
+        scanner = self._ds.scanner(**kwargs)
+        if "primary_key" not in (kwargs.get("columns") or []):
+            return scanner
+        spy = self
+
+        class _Scan:
+            def to_table(self):
+                table = scanner.to_table()
+                spy.key_rows.append(table.num_rows)
+                return table
+
+        return _Scan()
+
+
+class TestFindAnomaliesReadsOnlyTheTop:
+    def _dataset(self, tmp_path, monkeypatch):
+        from hypertopos.engine import lance_sql_agg
+
+        rng = np.random.default_rng(3)
+        n = 6000
+        norms = rng.permutation(n).astype(np.float32)
+        norms[10] = np.nan
+        confidence = rng.random(n).astype(np.float32)
+        norm_col = pa.array(norms, mask=np.arange(n) == 20)
+        keys = [f"k{i:05d}" for i in range(n)]
+        p = str(tmp_path / "g.lance")
+        lance.write_dataset(
+            pa.table(
+                {"primary_key": keys, "delta_norm": norm_col, "anomaly_confidence": confidence}
+            ),
+            p,
+            data_storage_version="2.2",
+            max_rows_per_file=1000,
+        )
+        spy = _KeyReadSpy(lance.dataset(p))
+        monkeypatch.setattr(lance_sql_agg, "_open_geometry", lambda path, version: spy)
+        ranked = [
+            (float(norms[i]), keys[i], float(confidence[i]))
+            for i in range(n)
+            if i != 20 and not np.isnan(norms[i])
+        ]
+        ranked.sort(key=lambda row: (-row[0], row[1]))
+        return p, spy, ranked
+
+    def test_same_page_without_reading_every_key_above_the_threshold(self, tmp_path, monkeypatch):
+        p, spy, ranked = self._dataset(tmp_path, monkeypatch)
+        above = [row for row in ranked if row[0] >= 1000.0]
+        result = find_anomalies(p, threshold=1000.0, top_n=5, offset=2)
+        assert result["keys"] == [row[1] for row in above[2:7]]
+        assert result["delta_norms"] == [row[0] for row in above[2:7]]
+        # the page plus the one row whose norm is NaN (the scan keeps it)
+        assert max(spy.key_rows) <= 8
+
+    def test_min_confidence_narrows_before_the_top_is_taken(self, tmp_path, monkeypatch):
+        p, spy, ranked = self._dataset(tmp_path, monkeypatch)
+        above = [row for row in ranked if row[0] >= 1000.0 and row[2] >= 0.5]
+        result = find_anomalies(p, threshold=1000.0, top_n=4, offset=0, min_confidence=0.5)
+        assert result["keys"] == [row[1] for row in above[:4]]
+        assert max(spy.key_rows) <= 5

@@ -655,6 +655,22 @@ class TestAnomalousEdges:
         assert "max_delta_norm" in s
         assert s["returned"] <= s["total_edges"]
 
+    def test_event_geometry_is_read_by_event_key(self, nav, monkeypatch):
+        """The event polygons are read by their own key, not by what they reference."""
+        expected = nav.anomalous_edges("A000", "A003", "tx_pattern")
+        storage = nav._storage
+        real = storage.read_geometry
+        calls: list[dict] = []
+
+        def _spy(*args, **kwargs):
+            calls.append(kwargs)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "read_geometry", _spy)
+        assert nav.anomalous_edges("A000", "A003", "tx_pattern") == expected
+        assert calls
+        assert all("point_keys" not in c and c.get("primary_keys") for c in calls)
+
     def test_event_geometry_enrichment_keys(self, nav):
         """Edges should have geometry fields from event pattern enrichment."""
         result = nav.anomalous_edges("A000", "A003", "tx_pattern")

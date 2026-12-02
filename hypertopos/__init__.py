@@ -26,6 +26,7 @@ from hypertopos.navigation.navigator import (
 )
 from hypertopos.sphere import HyperSession, HyperSphere
 from hypertopos.storage._lance_branches import BranchInfo, PromoteReport
+from hypertopos.storage._lance_versions import VersionCleanupReport
 from hypertopos.storage.calibration_history import CalibrationNotFoundError
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "BranchInfo",
     "BranchDiffReport",
     "PromoteReport",
+    "VersionCleanupReport",
     "GDSNavigator",
     "GDSError",
     "GDSNavigationError",
@@ -54,4 +56,4 @@ __all__ = [
     "IntrinsicExtrinsicReport",
     "LeadLagReport",
 ]
-__version__ = "0.12.0"
+__version__ = "0.13.0"

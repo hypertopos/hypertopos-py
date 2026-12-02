@@ -9,7 +9,7 @@
 [![PyArrow](https://img.shields.io/badge/format-PyArrow-red.svg)](https://arrow.apache.org/docs/python/)
 [![Lance](https://img.shields.io/badge/storage-Lance-blueviolet.svg)](https://github.com/lance-format/lance)
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io)
-[![Version](https://img.shields.io/badge/version-0.12.0-%235500FF.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.13.0-%235500FF.svg)](pyproject.toml)
 
 Describe your tables in a YAML file, run `hypertopos build`, and every entity gets a position relative to its own population — so "out of place", "similar", "drifting" and "different between groups" become distances you read instead of queries you write.
 
@@ -338,7 +338,7 @@ Every capability below comes from one decision: an entity is a point in a space 
 | Error-controlled detection | The alarm budget on every calibrated pattern; a cell gate (hypergeometric enrichment, Benjamini-Hochberg or Storey over cells) that names the regions holding more anomalies than their size predicts; a `calibration_age` alert when the reference gets old | A ranked list with no statement about false alarms or where they concentrate |
 | Limits of a calibration | `hypertopos.spark.calibration_card` states what a calibration can see: the smallest p-value a fitted entity can get, whether the population or a group can flag anyone at all, the groups pooled for being too small, and the dimensions where one value holds nearly every entity | Reading "no anomalies" as "nothing unusual" when the population was too small to flag anyone |
 | What the flags are made of | `calibration_card` reports `flag_drivers`, the share of the flagged entities led by each dimension, and `one_sided`, the entities with no incoming events and how many of them are flagged | Flags read one by one, with no view of what most of them rest on |
-| One record per entity | `hypertopos.spark.evidence_record` returns one row per entity with its p-value, flag, evidence in bits, top reasons with the measured value and its population rank, notes on what limits the evidence, and the calibration it comes from | A case file assembled by hand from several outputs |
+| One record per entity | `hypertopos.spark.evidence_record` returns one row per entity with its p-value, flag, evidence in bits, top reasons with the measured value and its population rank, notes on what limits the evidence (with `range_notes=True`, also the dimensions where the value is above the whole population), and the calibration it comes from | A case file assembled by hand from several outputs |
 | Population drift alert | `check_alerts` raises `population_drift` when the rows written since a calibration no longer follow the calibrated population (their p-values or a dimension's values), with the same test as Spark's `calibration_status`, also when the flagged count looks normal | Watching the alert count and missing a population that moved without raising it |
 | Verdicts an agent can act on | `assess_anomaly_certainty`, `consensus_classification`, `calibration_drift_report`, `theta_sensitivity_report` return a verdict with its rationale | Stitching several low-level calls and interpreting them by hand |
 | Anomaly by absence | `find_density_gaps` finds combinations that are missing from the population; `find_conformance_violations` checks declared rules | Outlier detection, which only sees extremes that exist |
@@ -374,6 +374,7 @@ Every capability below comes from one decision: an entity is a point in a space 
 |---|---|---|
 | Snapshot sessions | Every session reads one consistent snapshot while builds, ingests and recalibrations land; `is_stale()` and `refresh()` move it on | Pausing ingestion, or two reads of the same question that disagree |
 | Incremental ingest | `incremental_update` adds, changes and removes entities without a full rebuild | Rebuilding from source for every batch |
+| Version cleanup | `HyperSphere.cleanup_versions` and `hypertopos sphere cleanup` remove the dataset versions that updates leave on disk once a newer version superseded them more than `older_than` ago; the latest version is always kept, and cleanup is refused while a branch exists or an open session pins an older version | A sphere that grows with every update, or deleting dataset files by hand |
 | Operations CLI | `hypertopos sphere health`, `validate` and `diff` give CI gates and drift between two builds; vector-index health is reported before trajectory tools rely on it | Hand-rolled validation scripts |
 | An agent surface | The MCP server runs over stdio or HTTP with a session per agent and compact, strict-JSON responses sized for a context window | Wrapping a database in ad-hoc tools |
 | On Spark | `hypertopos.spark.find_anomalies(df, entity=…, …)` aggregates events per entity on the executors and returns a DataFrame with the calibrated anomaly score, flag, conformal p-value and the dimensions behind each score; with a `time` column the score also weighs how unusually each entity's activity changed between the two halves of the period (`score_axes`, the `current` axis), so it equals the score a sphere built from the same entities and events gives; `explain` breaks it down, `sphere_of` hands it to an agent. Runs on classic clusters and Spark Connect, including Databricks serverless | Exporting events, building features by hand and running a detector outside the cluster |
@@ -426,6 +427,7 @@ Full results: [Benchmarks](docs/benchmarks.md)
 | `hypertopos sphere diff OLD NEW [--json]` | Pattern inventory and calibration drift between two built spheres |
 | `hypertopos sphere ingest DIR --points FILE [--pattern ID] [--recalibrate auto\|force\|never] [--reindex] [--finalize] [--branch NAME] [--json]` | Append a table of new or changed entities (`.arrow`, `.parquet`, `.csv`, `.csv.gz` with a `primary_key` column) to a pattern; `--pattern` is optional when the sphere has exactly one |
 | `hypertopos sphere branch {list,create,delete,promote} DIR [NAME] [--purpose TEXT] [--json]` | Manage sphere branches |
+| `hypertopos sphere cleanup DIR [--older-than-hours H] [--json]` | Remove dataset versions that builds, ingests and recalibrations leave on disk once they were superseded more than `H` hours ago (default 24); the latest version of every dataset is kept |
 
 </details>
 

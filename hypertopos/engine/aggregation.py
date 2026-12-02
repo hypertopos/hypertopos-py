@@ -30,8 +30,8 @@ if TYPE_CHECKING:
     from hypertopos.model.sphere import RelationDef, Sphere
     from hypertopos.storage.reader import GDSReader
 
-# Lance SQL fast path threshold — geometry tables above this row count
-# push GROUP BY into the Lance scanner via lance_sql_agg.
+# Lance scan fast path threshold — geometry tables above this row count
+# are aggregated from a column scan via lance_sql_agg.
 _SUBPROCESS_THRESHOLD = 500_000
 
 # Reversed-scan threshold — reversed scan (per-group Lance count) is faster
@@ -509,7 +509,7 @@ def aggregate(
     # group_by_relation picks one by display name. The selected relation is
     # relabelled to a private edge label (gbl_edge) on a pattern copy, so every
     # path that matches relations by line id (in-process edge arrays and the
-    # Lance SQL slot lookup) sees only that slot under gbl_edge.
+    # Lance scan slot lookup) sees only that slot under gbl_edge.
     _gbl_rels = [i for i, r in enumerate(pattern.relations) if r.line_id == group_by_line]
     _gbl_names = [pattern.relations[i].role or pattern.relations[i].display_name for i in _gbl_rels]
     gbl_edge = group_by_line
@@ -1024,7 +1024,7 @@ def aggregate(
     # --- Internal timer for pivot slow-operation warning ---
     _t0_pivot = time.perf_counter()
 
-    # Parse metric — defer context_map building (DataFusion path skips it).
+    # Parse metric — defer context_map building (the Lance scan path skips it).
     agg_func: str | None = None
     agg_col: str | None = None
     cd_target_line: str | None = None
@@ -1086,7 +1086,7 @@ def aggregate(
                     f"event entity line."
                 )
         # context_map is built lazily — only when the Arrow fallback path needs it.
-        # DataFusion path does its own JOIN and never touches context_map.
+        # The Lance scan path does its own join and never touches context_map.
     else:
         raise RuntimeError(
             f"Unknown metric '{metric}'. Use 'count', 'count_distinct:<line>', "
@@ -1145,8 +1145,8 @@ def aggregate(
         and has_edge_data
     )
 
-    # E-pct block: vectorized median/pct<N> — PyArrow+numpy for both event and anchor patterns,
-    # DataFusion APPROX_PERCENTILE_CONT for anchor patterns (edges) with large row counts.
+    # E-pct block: vectorized median/pct<N> — exact on every path: in-process
+    # PyArrow+numpy, or the Lance scan path for large row counts.
     _use_vectorized_pct = (
         _pct_n is not None
         and not pivot_event_field
@@ -1159,7 +1159,7 @@ def aggregate(
         and has_edge_data
     )
 
-    # E2 block: filtered metric aggregate via Lance SQL
+    # E2 block: filtered metric aggregate via a Lance scan
     _use_filtered_lance_sql = (
         agg_func in ("sum", "avg", "min", "max")
         and _pct_n is None
@@ -1240,8 +1240,7 @@ def aggregate(
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        # Lance SQL count GROUP BY: pushed directly into Lance scanner via
-        # LanceDataset.sql() with positional UNION over the entity_keys slots
+        # Count GROUP BY from a Lance scan of the entity_keys slots
         # that point at group_by_line. No in-memory geo load, no subprocess
         # fork, no external datafusion package.
         _lance_sql_count_done = False
@@ -1288,7 +1287,7 @@ def aggregate(
             actually_sampled = False
 
     elif _use_vectorized_agg:
-        # --- E: sum/avg/min/max — Lance SQL for large tables,
+        # --- E: sum/avg/min/max — Lance scan for large tables,
         # in-process pyarrow handler for small / filter-bearing queries ---
         # _use_vectorized_agg guarantees agg_func and agg_col are set.
         _lance_sql_metric_done = False
@@ -1364,8 +1363,8 @@ def aggregate(
             actually_sampled = False
 
     elif _use_vectorized_pct:
-        # --- E-pct: median/pct<N> via Lance SQL approx_percentile_cont
-        # for large tables, in-process pyarrow+numpy (exact) fallback below ---
+        # --- E-pct: median/pct<N> — Lance scan for large tables,
+        # in-process pyarrow+numpy below; both exact ---
         # _use_vectorized_pct guarantees _pct_n, agg_func and agg_col are set.
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -1436,7 +1435,7 @@ def aggregate(
             actually_sampled = False
 
     elif _use_filtered_lance_sql:
-        # --- E2: filtered metric aggregate via Lance SQL ---
+        # --- E2: filtered metric aggregate via a Lance scan ---
         # _use_filtered_lance_sql guarantees agg_func and agg_col are set.
         from hypertopos.engine.lance_sql_agg import (
             aggregate_filtered_metric as _lance_sql_filtered_metric,
@@ -1461,7 +1460,7 @@ def aggregate(
         actually_sampled = False
 
     elif _use_vectorized_pivot:
-        # --- F: Vectorized pivot_event_field count via Lance SQL ---
+        # --- F: Vectorized pivot_event_field count via a Lance scan ---
         # _use_vectorized_pivot guarantees pivot_event_field is set.
         _lance_sql_pivot_done = False
         if (
@@ -1573,7 +1572,7 @@ def aggregate(
         )
     ):
         # --- G/G-distinct: Vectorized group_by_property count ---
-        # Lance SQL fast path for large tables, in-process pyarrow handler
+        # Lance scan fast path for large tables, in-process pyarrow handler
         # for small tables and queries with filter_by_keys / event_filters.
         # Every gate of this branch requires group_by_property, so prop_line_id/prop_name are set.
         _sub_done = False
@@ -1796,7 +1795,7 @@ def aggregate(
         or _use_vectorized_cd
     ):
         # Multi-level GROUP BY runs in-process pyarrow only — there is no
-        # Lance SQL fast path for two-level grouping in 0.3.0.
+        # Lance scan fast path for two-level grouping.
         import pyarrow as pa
         import pyarrow.compute as pc
 

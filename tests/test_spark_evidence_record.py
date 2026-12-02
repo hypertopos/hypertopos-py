@@ -191,3 +191,46 @@ def test_notes_say_when_the_reference_cannot_flag(spark, tmp_path):
     assert not calibration_card(result)["can_flag"]
     for rec in evidence_record(result, top_n=3).collect():
         assert "reference_cannot_flag" in rec["notes"]
+
+
+def test_range_notes_name_the_dimensions_at_the_populations_top(spark, tmp_path):
+    events = spark.range(6_000).selectExpr(
+        "concat('E', id % 300) AS src",
+        "concat('E', (id * 7919 + 13) % 300) AS dst",
+        "exp(randn(5)) * 100 * CASE WHEN id % 300 = 7 THEN 1000000 ELSE 1 END AS amt",
+    )
+    result = find_anomalies(
+        events, entity="src", counterparty="dst", amount="amt", sphere_root=str(tmp_path)
+    ).cache()
+    keys = [f"E{i}" for i in range(300)]
+    prefix = "at_population_maximum:"
+    amounts = {prefix + d for d in ("amount_sum_out", "amount_mean_out", "amount_max_out")}
+
+    plain = evidence_record(result, entities=keys).collect()
+    assert not any(n.startswith(prefix) for r in plain for n in r["notes"])
+
+    noted = {
+        r["entity"]: r["notes"]
+        for r in evidence_record(result, entities=keys, range_notes=True).collect()
+    }
+    assert amounts <= set(noted["E7"])
+    at_top = [n for notes in noted.values() for n in notes if n.startswith(prefix)]
+    assert len(at_top) == len(set(at_top))  # one entity at most holds the top of a dimension
+    assert {k: [n for n in v if not n.startswith(prefix)] for k, v in noted.items()} == {
+        r["entity"]: r["notes"] for r in plain
+    }
+
+    new = spark.range(40).selectExpr(
+        "concat('N', id % 2) AS src",
+        "concat('E', id % 300) AS dst",
+        "exp(randn(3)) * 100 * CASE WHEN id % 2 = 1 THEN 1e12 ELSE 1 END AS amt",
+    )
+    scored = score(new, like=result).cache()
+    late = {
+        r["entity"]: set(r["notes"])
+        for r in evidence_record(
+            scored, entities=["N0", "N1"], events=new, range_notes=True
+        ).collect()
+    }
+    assert amounts <= late["N1"]
+    assert not amounts & late["N0"]

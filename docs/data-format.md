@@ -238,22 +238,35 @@ The key principle: the agent reads only `sphere.json` on startup. Everything els
 
 ---
 
-## Version Lifecycle *(concept — not yet finalized)*
+## Old versions and cleanup
 
-```mermaid
-stateDiagram-v2
-    [*] --> prerelease: build starts
-    prerelease --> production: build completes
-    production --> deprecated: new version built
-    deprecated --> orphaned: GC after grace period
-```
+Every write to a Lance dataset (build steps, index builds, compaction,
+`incremental_update`, `recalibrate`) commits a new version and keeps the old
+ones, together with the files only they use. A session reads the versions it
+pinned when it opened, so a sphere keeps working while it is written to, and
+it grows on disk until old versions are removed.
 
-- **prerelease** -- data is being written; not yet available for navigation.
-- **production** -- active version; all navigation reads from this version.
-- **deprecated** -- superseded by a newer version; kept for grace period.
-- **orphaned** -- no longer referenced; eligible for garbage collection after the grace period.
+`HyperSphere.cleanup_versions(older_than=timedelta(days=1))` (CLI:
+`hypertopos sphere cleanup DIR [--older-than-hours H]`) removes, from every
+dataset of the sphere, the versions that were superseded by a newer one more
+than `older_than` ago:
 
-Only one version per line or pattern is in `production` at any time.
+- the latest version of every dataset is always kept, and so is any version
+  that was still the latest within `older_than`, however long ago it was
+  committed;
+- calibration-epoch tags (`epoch_<N>`) on removed versions are dropped; any
+  other tag keeps its version;
+- it is refused while the sphere has a branch, because a branch reads the
+  versions it was created from, and while an open session in the same
+  process has pinned a version that is no longer the latest;
+- a session in another process (an MCP server, for example) cannot be seen:
+  it keeps working as long as it refreshes (or is reopened) within
+  `older_than` after each write, because a version it still reads is removed
+  only once a newer one has been the latest for longer than `older_than`;
+- files of a write still in progress are never removed.
+
+Cleanup never runs on its own. Calibration history for drift reports lives in
+`_gds_meta/calibration_history/` and is not affected.
 
 ---
 

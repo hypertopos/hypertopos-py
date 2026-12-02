@@ -384,8 +384,9 @@ class AdjacencyIndex:
         key: str,
         ts_min: float | None = None,
         columns: tuple[str, ...] = ("to_key", "timestamp"),
+        ts_max: float | None = None,
     ) -> dict[str, list[Any]]:
-        """Out-edges of `key`, optionally window-filtered by `ts >= ts_min`.
+        """Out-edges of `key`, optionally cut to `ts >= ts_min` and/or `ts <= ts_max`.
 
         Returns a dict mapping requested column name to a Python list. Caller
         iterates per-column without materializing per-row tuples. Unrequested
@@ -409,6 +410,9 @@ class AdjacencyIndex:
 
         ts_array = self._out_grouped["timestamp_list"][idx].values
         mask = pc.greater_equal(ts_array, ts_min) if ts_min is not None else None
+        if ts_max is not None:
+            below = pc.less_equal(ts_array, ts_max)
+            mask = below if mask is None else pc.and_(mask, below)
         result: dict[str, list[Any]] = {}
         for col in columns:
             list_col_name = f"{col}_list"
@@ -423,8 +427,9 @@ class AdjacencyIndex:
         key: str,
         ts_min: float | None = None,
         columns: tuple[str, ...] = ("from_key", "timestamp"),
+        ts_max: float | None = None,
     ) -> dict[str, list[Any]]:
-        """In-edges of `key`, optionally window-filtered by `ts >= ts_min`.
+        """In-edges of `key`, optionally cut to `ts >= ts_min` and/or `ts <= ts_max`.
 
         Returns a dict mapping requested column name to a Python list. Caller
         iterates per-column without materializing per-row tuples. Unrequested
@@ -448,6 +453,9 @@ class AdjacencyIndex:
 
         ts_array = self._in_grouped["timestamp_list"][idx].values
         mask = pc.greater_equal(ts_array, ts_min) if ts_min is not None else None
+        if ts_max is not None:
+            below = pc.less_equal(ts_array, ts_max)
+            mask = below if mask is None else pc.and_(mask, below)
         result: dict[str, list[Any]] = {}
         for col in columns:
             list_col_name = f"{col}_list"

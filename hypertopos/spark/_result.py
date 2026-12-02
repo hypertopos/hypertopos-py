@@ -44,12 +44,12 @@ def result_table(
     """
     if scores is None:
         scores = calibration.score(entities, members=members)
-    delta = scores.delta.astype(np.float64)
-    shares = 100.0 * calibration.score_shares(entities, scores.score_delta)
+    shares = calibration.score_shares(entities, scores.score_delta)
+    shares *= 100.0
     k = min(TOP_REASONS, len(calibration.dims))
     top = np.argsort(-shares, axis=1, kind="stable")[:, :k]
-    rows = np.arange(len(delta))
-    names = np.asarray(calibration.dims, dtype=object)
+    rows = np.arange(len(shares))
+    names = pa.array(calibration.dims, pa.string())
 
     columns: dict[str, pa.Array] = {
         KEY: entities[KEY].combine_chunks(),
@@ -60,8 +60,10 @@ def result_table(
         "delta_norm": pa.array(scores.delta_norm.astype(np.float64)),
     }
     for i in range(k):
-        columns[f"reason_{i + 1}_dim"] = pa.array(names[top[:, i]].tolist(), type=pa.string())
-        columns[f"reason_{i + 1}_delta"] = pa.array(delta[rows, top[:, i]])
+        columns[f"reason_{i + 1}_dim"] = names.take(pa.array(top[:, i]))
+        columns[f"reason_{i + 1}_delta"] = pa.array(
+            scores.delta[rows, top[:, i]].astype(np.float64)
+        )
         columns[f"reason_{i + 1}_pct"] = pa.array(shares[rows, top[:, i]])
     if calibration.group_by is not None and scores.calibration_scope is not None:
         columns[calibration.group_by] = entities[calibration.group_by].combine_chunks()

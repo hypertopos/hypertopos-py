@@ -481,6 +481,8 @@ class Attribution:
 
 
 SHAPLEY_ORDERINGS = 32
+# Rows per matrix product in _shapley_d2: bounds its working memory at any row count.
+_SHAPLEY_BLOCK = 16_384
 
 
 def _shapley_d2(r: np.ndarray, cov: np.ndarray, orderings: int) -> np.ndarray:
@@ -500,12 +502,21 @@ def _shapley_d2(r: np.ndarray, cov: np.ndarray, orderings: int) -> np.ndarray:
         scale = float(np.trace(cov)) / d if d else 1.0
         cov = cov + np.eye(d) * (1e-9 * (scale if scale > 0 else 1.0))
     rng = np.random.default_rng(0)
-    out = np.zeros(rows.shape)
-    for _ in range(orderings):
+    eye = np.eye(d)
+    # One (D, D) map per ordering, back in the dimensions' own order: every
+    # ordering's whitened coordinates of a block of rows are one matrix product.
+    maps = np.zeros((orderings, d, d))
+    for o in range(orderings):
         perm = rng.permutation(d)
         chol = np.linalg.cholesky(cov[np.ix_(perm, perm)])
-        out[:, perm] += np.linalg.solve(chol, rows[:, perm].T).T ** 2
-    shares: np.ndarray = out / orderings
+        maps[o][np.ix_(perm, perm)] = np.linalg.solve(chol, eye).T
+    wide = maps.transpose(1, 0, 2).reshape(d, orderings * d)
+    shares = np.empty(rows.shape)
+    for start in range(0, len(rows), _SHAPLEY_BLOCK):
+        part = rows[start : start + _SHAPLEY_BLOCK] @ wide
+        np.square(part, out=part)
+        shares[start : start + _SHAPLEY_BLOCK] = part.reshape(-1, orderings, d).sum(axis=1)
+    shares /= orderings
     return shares if r.ndim == 2 else shares[0]
 
 
@@ -518,8 +529,9 @@ def dim_shares_rows(ref: Reference, score_delta: np.ndarray) -> np.ndarray:
     cov = np.linalg.pinv(ref.lw_precision, hermitian=True)
     shares = _shapley_d2(r, cov, SHAPLEY_ORDERINGS)
     total = shares.sum(axis=1, keepdims=True)
-    out: np.ndarray = np.divide(shares, total, out=np.zeros_like(shares), where=total > 0)
-    return out
+    # In place: a row whose shares sum to zero holds only zeros already.
+    np.divide(shares, total, out=shares, where=total > 0)
+    return shares
 
 
 def dim_shares(

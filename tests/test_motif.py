@@ -3335,3 +3335,64 @@ def test_fan_motif_finds_a_burst_followed_by_later_ordinary_edges(direction, enu
     # A window shorter than the burst finds the densest part of it.
     (part,) = enum("HUB", adj, 6 * 3600.0, 3)
     assert part["k"] == 5
+
+
+def _adj_of(edges):  # type: ignore[no-untyped-def]
+    from hypertopos.engine.adjacency import AdjacencyIndex
+
+    return AdjacencyIndex.from_edge_lists(
+        from_keys=[e[0] for e in edges],
+        to_keys=[e[1] for e in edges],
+        timestamps=[e[2] for e in edges],
+        amounts=[1.0] * len(edges),
+        event_keys=[f"e{i}" for i in range(len(edges))],
+    )
+
+
+_LATER = 30 * 86400.0
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_split_recombine_finds_a_diamond_followed_by_a_later_ordinary_edge(direction) -> None:  # type: ignore[no-untyped-def]
+    # A -> M1..M3 -> D within the hour, then one ordinary edge of the seed weeks later.
+    diamond = [("A", f"M{i}", 100.0 * i) for i in range(3)]
+    diamond += [(f"M{i}", "D", 1000.0 + 100.0 * i) for i in range(3)]
+    later = ("A", "X", _LATER) if direction == "forward" else ("Y", "D", _LATER)
+    seed = "A" if direction == "forward" else "D"
+    (found,) = GDSNavigator._enum_split_recombine_via_adj(
+        seed, _adj_of([*diamond, later]), 24 * 3600.0, 3, direction
+    )
+    assert (found["source"], found["sink"]) == ("A", "D")
+    assert found["intermediaries"] == ["M0", "M1", "M2"]
+
+
+@pytest.mark.parametrize("seed", ["S1", "D1"])
+def test_bipartite_burst_finds_a_burst_followed_by_a_later_ordinary_edge(seed) -> None:  # type: ignore[no-untyped-def]
+    # K_{3,3} within minutes, then one ordinary edge of the seed weeks later.
+    burst = [(f"S{s}", f"D{d}", 100.0 + 10.0 * s + d) for s in (1, 2, 3) for d in (1, 2, 3)]
+    later = ("S1", "X", _LATER) if seed == "S1" else ("Y", "D1", _LATER)
+    (found,) = GDSNavigator._enum_bipartite_burst_via_adj(
+        seed, _adj_of([*burst, later]), 24 * 3600.0, 3, 3
+    )
+    assert found["sources"] == ["S1", "S2", "S3"]
+    assert found["sinks"] == ["D1", "D2", "D3"]
+
+
+def test_bipartite_burst_ignores_edges_long_after_an_earlier_window() -> None:
+    # S1 fans out to D1..D3 early; S2 and S3 reach the same sinks only weeks later.
+    edges = [("S1", f"D{d}", 100.0 + d) for d in (1, 2, 3)]
+    edges += [(f"S{s}", f"D{d}", _LATER + s + d) for s in (2, 3) for d in (1, 2, 3)]
+    edges.append(("S1", "X", 2 * _LATER))
+    assert GDSNavigator._enum_bipartite_burst_via_adj("S1", _adj_of(edges), 24 * 3600.0, 3, 3) == []
+
+
+@pytest.mark.parametrize("seed", ["S1", "D1"])
+def test_bipartite_burst_survives_unrelated_edges_in_the_same_window(seed) -> None:  # type: ignore[no-untyped-def]
+    # The seed also deals with a counterparty outside the burst, within the window.
+    burst = [(f"S{s}", f"D{d}", 100.0 + 10.0 * s + d) for s in (1, 2, 3) for d in (1, 2, 3)]
+    extra = [("S1", "X", 150.0), ("Q", "X", 151.0), ("Y", "D1", 152.0), ("Y", "Z", 153.0)]
+    (found,) = GDSNavigator._enum_bipartite_burst_via_adj(
+        seed, _adj_of([*burst, *extra]), 24 * 3600.0, 3, 3
+    )
+    assert found["sources"] == ["S1", "S2", "S3"]
+    assert found["sinks"] == ["D1", "D2", "D3"]

@@ -12,7 +12,7 @@ import uuid
 import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from hypertopos.model.sphere import Sphere
 from hypertopos.navigation.navigator import GDSNavigator
 from hypertopos.storage import _lance_branches
 from hypertopos.storage._lance_branches import BranchInfo, Pin, PromoteReport
+from hypertopos.storage._lance_versions import VersionCleanupReport, cleanup_sphere_versions
 from hypertopos.storage.cache import GDSCache
 from hypertopos.storage.exceptions import GDSError, GDSStorageError
 from hypertopos.storage.reader import GDSReader
@@ -117,6 +118,25 @@ class HyperSphere:
         """
         _refuse_if_branch_in_use(self._reader._base, name)
         _lance_branches.delete_branch(self._reader._base, name)
+
+    def cleanup_versions(self, older_than: timedelta = timedelta(days=1)) -> VersionCleanupReport:
+        """Remove dataset versions superseded by a newer one more than ``older_than`` ago.
+
+        Every build, ingest and recalibration commits new versions and keeps
+        the old ones on disk; this frees them. The latest version of every
+        dataset, and any version that was still the latest within
+        ``older_than``, is kept. Refused while the sphere has a branch, or
+        while an open session in this process has pinned a version that is
+        no longer the latest (refresh or close it first). Sessions in other
+        processes are not visible: one keeps working as long as it refreshes
+        (or is reopened) within ``older_than`` (default one day) after each write.
+        """
+        if older_than < timedelta(0):
+            raise ValueError(f"older_than must not be negative, got {older_than}")
+        base = self._reader._base
+        return cleanup_sphere_versions(
+            base, older_than=older_than, session_pins=_open_session_pins(base)
+        )
 
     def promote_branch(self, name: str, *, agent_id: str = "_promote") -> PromoteReport:
         """Make main equal to branch ``name`` by replaying its recipes on main.
@@ -258,6 +278,16 @@ def _refuse_if_branch_in_use(base: Path | str, name: str) -> None:
             f"branch {name!r} is read by {len(holders)} open session(s) in this process "
             f"(agent ids: {sorted(holders)}); close them first"
         )
+
+
+def _open_session_pins(base: Path | str) -> list[tuple[str, dict[str, Pin]]]:
+    """(agent id, version pins) of every open session in this process on ``base``."""
+    target = Path(base).resolve()
+    return [
+        (s._manifest.agent_id, dict(s._reader._pinned_lance_versions))
+        for s in list(_LIVE_SESSIONS)
+        if s._manifest.status != "expired" and Path(s._reader._base).resolve() == target
+    ]
 
 
 class HyperSession:

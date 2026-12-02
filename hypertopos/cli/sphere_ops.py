@@ -550,6 +550,35 @@ def _geometry_version(lance_path: str, branch: str | None = None) -> int | None:
         return None
 
 
+def run_sphere_cleanup(sphere_path: str, older_than_hours: float, as_json: bool) -> None:
+    """Cleanup verb: remove dataset versions superseded more than ``older_than_hours`` ago.
+
+    Exits 1 on a non-sphere path, a negative age, a refused cleanup (the
+    sphere has a branch) or a storage error (e.g. a file another process holds
+    open on Windows); datasets cleaned before the error stay cleaned.
+    """
+    from dataclasses import asdict
+    from datetime import timedelta
+
+    from hypertopos.sphere import HyperSphere
+
+    _sphere_json_path(sphere_path)
+    try:
+        report = HyperSphere.open(sphere_path).cleanup_versions(
+            older_than=timedelta(hours=older_than_hours)
+        )
+    except (GDSError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if as_json:
+        print(_dump_json(asdict(report)))
+    else:
+        print(
+            f"Removed {report.versions_removed} old versions "
+            f"({report.bytes_removed / 1e6:.1f} MB) across {report.datasets} datasets"
+        )
+
+
 def run_sphere_branch(
     sphere_path: str,
     action: str,

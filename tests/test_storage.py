@@ -2022,6 +2022,70 @@ class TestLanceGeometry:
         # Each key appears 200/50 = 4 times, total = 8
         assert len(result) == 8
 
+    def test_read_geometry_primary_keys_matches_polygons_only(self, tmp_path):
+        """primary_keys reads the named polygons, not the polygons that reference them."""
+        import json as json_mod
+
+        import lance
+
+        from hypertopos.builder.builder import EDGE_STRUCT_TYPE
+
+        keys = ["K-1", "K-2", "K-3", "O'K"]
+        referenced = [["K-2"], ["K-1"], ["K-1"], ["K-3"]]
+        n = len(keys)
+        edges = [
+            [{"line_id": "l", "point_key": r[0], "status": "alive", "direction": "in"}]
+            for r in referenced
+        ]
+        stamp = pa.array([datetime(2024, 1, 1, tzinfo=UTC)] * n, type=pa.timestamp("us", tz="UTC"))
+        table = pa.table(
+            {
+                "primary_key": keys,
+                "scale": pa.array([1] * n, type=pa.int32()),
+                "delta": pa.array([[0.0, 0.0]] * n, type=pa.list_(pa.float32(), 2)),
+                "delta_norm": pa.array([1.0, 2.0, 3.0, 4.0], type=pa.float32()),
+                "score_rank_pct": pa.array([50.0] * n, type=pa.float32()),
+                "is_anomaly": pa.array([False] * n, type=pa.bool_()),
+                "edges": pa.array(edges, type=pa.list_(EDGE_STRUCT_TYPE)),
+                "entity_keys": pa.array(referenced, type=pa.list_(pa.string())),
+                "last_refresh_at": stamp,
+                "updated_at": stamp,
+            }
+        )
+        lance_dir = tmp_path / "geometry" / "p"
+        lance_dir.mkdir(parents=True)
+        lance.write_dataset(table, str(lance_dir / "data.lance"))
+        meta_dir = tmp_path / "_gds_meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        (meta_dir / "sphere.json").write_text(
+            json_mod.dumps(
+                {
+                    "sphere_id": "t",
+                    "format_version": "4.0",
+                    "name": "t",
+                    "storage": {"geometry": {"format": "lance"}},
+                    "lines": {},
+                    "patterns": {},
+                }
+            )
+        )
+        reader = GDSReader(base_path=str(tmp_path))
+        reader.read_sphere()
+
+        by_reference = reader.read_geometry("p", 1, point_keys=["K-1"])
+        assert sorted(by_reference["primary_key"].to_pylist()) == ["K-1", "K-2", "K-3"]
+
+        by_key = reader.read_geometry("p", 1, primary_keys=["K-1", "O'K", "missing"])
+        assert sorted(by_key["primary_key"].to_pylist()) == ["K-1", "O'K"]
+
+        projected = reader.read_geometry(
+            "p", 1, primary_keys=["K-1", "K-3"], columns=["primary_key"], filter="delta_norm > 2"
+        )
+        assert projected.schema.names == ["primary_key"]
+        assert projected["primary_key"].to_pylist() == ["K-3"]
+
+        assert reader.read_geometry("p", 1, primary_keys=[]).num_rows == 0
+
     def test_read_geometry_column_projection(self, tmp_path):
         """read_geometry with columns= returns only requested columns."""
         import json as json_mod

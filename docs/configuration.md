@@ -147,6 +147,21 @@ reindexed, finalized}`. Patterns carrying generalized dimension blocks (geo /
 metric / semantic) cannot be reconstructed incrementally and exit 1 with a
 clear message directing you to a full rebuild.
 
+#### `hypertopos sphere cleanup`
+
+```bash
+hypertopos sphere cleanup my_sphere/ [--older-than-hours 24] [--json]
+```
+
+Removes dataset versions superseded by a newer one more than
+`--older-than-hours` ago (default 24) and the files only they use; the latest
+version of every dataset, and any version that was still the latest within
+that age, is kept. Every build, ingest and recalibration leaves old versions
+on disk until this runs. A session another process (an MCP server, for
+example) has open keeps working as long as it refreshes (or is reopened)
+within that age after each write. Exits 1 while the sphere has a branch or on a storage error. JSON
+payload: `{datasets, versions_removed, bytes_removed}`.
+
 ---
 
 ## YAML Reference — `sphere.yaml`

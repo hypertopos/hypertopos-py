@@ -581,11 +581,11 @@ def _classify_changed_keys(
     import lance
 
     ds = lance.dataset(geometry) if isinstance(geometry, str) else geometry
-    escaped = [k.replace("'", "''") for k in primary_keys]
-    in_clause = ", ".join(f"'{k}'" for k in escaped)
+    from hypertopos.storage._filters import key_filter
+
     existing_table = ds.to_table(
         columns=["primary_key"],
-        filter=f"primary_key IN ({in_clause})",
+        filter=key_filter("primary_key", primary_keys, ds.schema.field("primary_key").type),
     )
     existing_set = set(existing_table["primary_key"].to_pylist())
     new_keys = [k for k in primary_keys if k not in existing_set]
@@ -1459,15 +1459,19 @@ class GDSBuilder:
     ) -> GDSBuilder:
         """Auto-compute graph structural features from event data.
 
-        Supported features: "in_degree", "out_degree", "reciprocity", "counterpart_overlap".
-        Each feature becomes a continuous dimension on the anchor pattern.
+        Supported features: "in_degree", "out_degree", "reciprocity",
+        "counterpart_overlap", and with ``hypertopos[graph]`` installed
+        "pagerank", "betweenness", "community", "clustering_coefficient" and
+        "connected_component". Each feature becomes a dimension on the anchor
+        pattern.
 
         Args:
             anchor_line: Target anchor line.
             event_line: Source event line with from/to columns.
             from_col: Column name for source entity FK.
             to_col: Column name for destination entity FK.
-            features: List of features to compute (default: all four).
+            features: Features to compute (default: "in_degree", "out_degree",
+                "reciprocity", "counterpart_overlap").
         """
         from hypertopos.builder.derived import GraphFeaturesSpec
 
@@ -5068,9 +5072,10 @@ class GDSBuilder:
         def _delete_old_rows() -> None:
             if keys_to_delete:
                 ds = _lance_branches.open_ref(lance_path, branch)
-                escaped = [k.replace("'", "''") for k in keys_to_delete]
-                in_clause = ", ".join(f"'{k}'" for k in escaped)
-                ds.delete(f"primary_key IN ({in_clause})")
+                from hypertopos.storage._filters import key_filter
+
+                key_type = ds.schema.field("primary_key").type
+                ds.delete(key_filter("primary_key", keys_to_delete, key_type))
 
         deleted_count = len(deleted_keys) if deleted_keys else 0
 

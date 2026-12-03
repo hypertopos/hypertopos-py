@@ -82,6 +82,54 @@ def test_repeated_builds_identical_and_time_ordered() -> None:
             assert not ((np.diff(vals) < 0) & (np.diff(parents) == 0)).any()
 
 
+def _with_missing_stamps(table: pa.Table) -> pa.Table:
+    ts = table["timestamp"].to_numpy().copy()
+    ts[::7] = np.nan
+    missing = np.zeros(len(ts), dtype=bool)
+    missing[3::11] = True
+    return table.set_column(
+        table.schema.get_field_index("timestamp"), "timestamp", pa.array(ts, mask=missing)
+    )
+
+
+def _row_filter(edges: list, ts_min: float | None, ts_max: float | None) -> list[tuple]:
+    """(key, event_key) in list order, as the window read promises: no bounds
+    keeps every row; any bound drops null and NaN stamps."""
+    if ts_min is None and ts_max is None:
+        return [(e[0], e[3]) for e in edges]
+    return [
+        (e[0], e[3])
+        for e in edges
+        if e[1] is not None
+        and e[1] == e[1]
+        and (ts_min is None or e[1] >= ts_min)
+        and (ts_max is None or e[1] <= ts_max)
+    ]
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [(None, None), (10.0, None), (None, 20.0), (10.0, 20.0), (20.0, 10.0), (-1.0, 99.0)],
+)
+def test_window_reads_match_a_row_filter_with_nan_and_null_stamps(
+    bounds: tuple[float | None, float | None],
+) -> None:
+    ts_min, ts_max = bounds
+    adj = AdjacencyIndex._from_table(_with_missing_stamps(_edge_table(n=900, n_keys=8)))
+    for key in adj._out_key_to_idx:
+        got = adj.neighbors_out_window(
+            key, ts_min=ts_min, ts_max=ts_max, columns=("to_key", "event_key")
+        )
+        want = _row_filter(adj.neighbors_out(key), ts_min, ts_max)
+        assert list(zip(got["to_key"], got["event_key"], strict=True)) == want
+    for key in adj._in_key_to_idx:
+        got = adj.neighbors_in_window(
+            key, ts_min=ts_min, ts_max=ts_max, columns=("from_key", "event_key")
+        )
+        want = _row_filter(adj.neighbors_in(key), ts_min, ts_max)
+        assert list(zip(got["from_key"], got["event_key"], strict=True)) == want
+
+
 def test_window_reads_take_an_inclusive_upper_bound() -> None:
     table = _edge_table(n=600, n_keys=8, n_chunks=2)
     adj = AdjacencyIndex._from_table(table)

@@ -848,7 +848,7 @@ patterns:
 | `event_line` | string | — | **Required.** Event line with from/to columns. |
 | `from_col` | string | — | **Required.** Source entity FK column. |
 | `to_col` | string | — | **Required.** Destination entity FK column. |
-| `features` | list | all nine | Which features to compute. Requires `pip install hypertopos[graph]` for pagerank/betweenness/community/clustering_coefficient/connected_component. |
+| `features` | list | `in_degree`, `out_degree`, `reciprocity`, `counterpart_overlap` | Which features to compute; list the others explicitly. Requires `pip install hypertopos[graph]` for pagerank/betweenness/community/clustering_coefficient/connected_component. |
 
 ---
 

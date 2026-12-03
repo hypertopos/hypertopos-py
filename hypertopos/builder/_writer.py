@@ -270,6 +270,6 @@ def delete_points(
     if not lance_path.exists():
         return
     ds = _lance.dataset(str(lance_path))
-    escaped = [k.replace("'", "''") for k in keys]
-    in_clause = ", ".join(f"'{k}'" for k in escaped)
-    ds.delete(f"primary_key IN ({in_clause})")
+    from hypertopos.storage._filters import key_filter
+
+    ds.delete(key_filter("primary_key", keys, ds.schema.field("primary_key").type))

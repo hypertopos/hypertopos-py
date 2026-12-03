@@ -2861,6 +2861,8 @@ class TestReadPointsBatch:
             field_names = ["primary_key"]
 
         class FakeDataset:
+            schema = pa.schema([("primary_key", pa.string())])
+
             def describe_indices(self):
                 return [FakeIndex()]
 

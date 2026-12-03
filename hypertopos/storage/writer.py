@@ -20,6 +20,7 @@ import numpy as np
 import pyarrow as pa
 
 from hypertopos.model.objects import SolidSlice
+from hypertopos.storage._schemas import SORTED_ADJACENCY_SOURCE_KEY
 from hypertopos.storage.exceptions import GDSStorageError
 
 if TYPE_CHECKING:
@@ -56,6 +57,10 @@ _IVF_MIN_ROWS_PER_PARTITION = 256
 # How long write_sphere_json keeps retrying a replace that another open
 # handle blocks (Windows file-sharing semantics).
 _REPLACE_RETRY_SECONDS = 1.0
+
+
+# Datasets next to ``edges/<pattern>/data.lance`` the adjacency index opens from.
+_SORTED_ADJACENCY = ("by_from", "by_to", "nodes")
 
 
 def _ivf_num_partitions(n_rows: int) -> int:
@@ -1071,21 +1076,41 @@ class GDSWriter:
 
         Schema: from_key, to_key, event_key, timestamp, amount.
         Used for runtime graph traversal and lazy chain discovery.
+
+        Also writes the rows sorted by ``from_key`` (``by_from.lance``) and by
+        ``to_key`` (``by_to.lance``) and per-node neighbour stats
+        (``nodes.lance``), from which the adjacency index opens without
+        grouping the edges. Each copy records the ``data.lance`` version it
+        was made from; the reader ignores copies of any other version.
         """
+        from hypertopos.engine import adjacency
+
+        sorted_tables = adjacency.sorted_adjacency_tables(edges_table)
         lance_dir = self._base / "edges" / pattern_id
         lance_dir.mkdir(parents=True, exist_ok=True)
         lance_path = str(lance_dir / "data.lance")
         _write_lance(edges_table, lance_path, mode="overwrite")
         self._create_edge_indexes(lance_path)
+        stamp = {SORTED_ADJACENCY_SOURCE_KEY: str(_lance.dataset(lance_path).version)}
+        for name, table in zip(_SORTED_ADJACENCY, sorted_tables, strict=True):
+            _write_lance(
+                table.replace_schema_metadata(stamp),
+                str(lance_dir / f"{name}.lance"),
+                mode="overwrite",
+            )
 
     def append_edges(
         self,
         pattern_id: str,
         new_edges: pa.Table,
     ) -> None:
-        """Append new edges to existing Lance dataset (streaming build)."""
-        lance_path = str(self._base / "edges" / pattern_id / "data.lance")
-        _write_lance(new_edges, lance_path, mode="append")
+        """Append new edges to existing Lance dataset (streaming build).
+
+        The sorted edge copies ``write_edges`` wrote no longer match the edge
+        table's version, so the adjacency index is built from the edge table.
+        """
+        lance_dir = self._base / "edges" / pattern_id
+        _write_lance(new_edges, str(lance_dir / "data.lance"), mode="append")
 
     def create_edge_indexes(self, pattern_id: str) -> None:
         """Build BTREE indexes on from_key and to_key after streaming writes."""

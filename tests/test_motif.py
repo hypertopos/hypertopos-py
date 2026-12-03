@@ -1507,6 +1507,41 @@ class TestFanInActiveSeedsFilter:
         assert set(seeds) == {"S1"}
 
 
+@pytest.mark.parametrize(
+    "motif_type",
+    [
+        "fan_out",
+        "fan_in",
+        "cycle_2",
+        "cycle_3",
+        "split_recombine",
+        "bipartite_burst",
+        "structuring",
+        "chain_k",
+    ],
+)
+def test_active_seeds_keep_the_given_seed_order(motif_type: str) -> None:
+    """Seeds come back in the caller's order, so the seed a motif is reported
+    under does not depend on the process's string hashing."""
+    from hypertopos.engine.adjacency import AdjacencyIndex
+
+    n = 300
+    keys = [f"K{i:03d}" for i in range(n)]
+    edges = [(keys[i], keys[(i + d) % n]) for i in range(n) for d in (1, 2, 3)]
+    adj = AdjacencyIndex.from_edge_lists(
+        from_keys=[u for u, _ in edges],
+        to_keys=[v for _, v in edges],
+        timestamps=[0.0] * len(edges),
+        amounts=[20000.0] * len(edges),
+        event_keys=[f"e{j}" for j in range(len(edges))],
+    )
+    given = [str(k) for k in np.random.default_rng(3).permutation(keys)]
+    seeds = GDSNavigator._active_seeds_for_motif(
+        adj, all_seeds=given, motif_type=motif_type, effective_min_k=3
+    )
+    assert seeds == given
+
+
 class TestFanInEndToEnd:
     """score_motif and find_high_potential_motifs cover fan_in."""
 
@@ -3396,3 +3431,22 @@ def test_bipartite_burst_survives_unrelated_edges_in_the_same_window(seed) -> No
     )
     assert found["sources"] == ["S1", "S2", "S3"]
     assert found["sinks"] == ["D1", "D2", "D3"]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "score_motif",
+        "find_high_potential_motifs",
+        "_rank_motifs",
+        "_active_seeds_for_motif",
+        "_enumerate_bipartite_burst",
+    ],
+)
+def test_bipartite_burst_sink_default_is_two(method: str) -> None:
+    import inspect
+
+    from hypertopos.navigation.navigator import GDSNavigator
+
+    params = inspect.signature(getattr(GDSNavigator, method)).parameters
+    assert params["min_m"].default == 2

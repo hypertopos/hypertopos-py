@@ -4,7 +4,7 @@
 # See LICENSE.md in the repository root for full terms.
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -112,6 +112,148 @@ def _order_lists(grouped: pa.Table) -> pa.Table:
     return pa.table(columns)
 
 
+class _LazyPairCounts(Mapping[tuple[str, str], int]):
+    """Edge count per ``(from_key, to_key)`` pair, self-loops included.
+
+    A lookup counts the out-edges of its source once, on first use; iterating,
+    ``len`` or comparing builds the whole mapping.
+    """
+
+    def __init__(self, to_lists: Any, key_to_idx: dict[str, int]) -> None:
+        self._to_lists = to_lists
+        self._key_to_idx = key_to_idx
+        self._by_source: dict[str, dict[str, int]] = {}
+        self._full: dict[tuple[str, str], int] | None = None
+
+    def _source(self, source: str) -> dict[str, int]:
+        counts = self._by_source.get(source)
+        if counts is None:
+            counts = {}
+            idx = self._key_to_idx.get(source)
+            if idx is not None:
+                for target in self._to_lists[idx].as_py():
+                    counts[target] = counts.get(target, 0) + 1
+            self._by_source[source] = counts
+        return counts
+
+    def _all(self) -> dict[tuple[str, str], int]:
+        if self._full is None:
+            self._full = {
+                (source, target): count
+                for source in self._key_to_idx
+                for target, count in self._source(source).items()
+            }
+        return self._full
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        try:
+            source, target = key
+        except (TypeError, ValueError):
+            return default
+        return self._source(source).get(target, default)
+
+    def __contains__(self, key: object) -> bool:
+        return self.get(key) is not None
+
+    def __getitem__(self, key: tuple[str, str]) -> int:
+        count = self.get(key)
+        if count is None:
+            raise KeyError(key)
+        return int(count)
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(self._all())
+
+    def __len__(self) -> int:
+        return len(self._all())
+
+
+def sorted_adjacency_tables(edges: pa.Table) -> tuple[pa.Table, pa.Table, pa.Table]:
+    """The edge rows sorted by ``from_key`` and by ``to_key``, and per-node stats.
+
+    Each copy is sorted by (key, timestamp, row position in ``edges``), with
+    timestamps finite ascending, then NaN, then null: the per-key order
+    :meth:`AdjacencyIndex.from_table` gives. The node table has every key
+    (sorted), its distinct out- and in-neighbour counts and its largest
+    out-amount, all without self-loops (null when the key has no such amount).
+    """
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    numbered = edges.append_column("_row", pa.array(np.arange(edges.num_rows, dtype=np.int64)))
+
+    def _by(key: str) -> pa.Table:
+        order = pc.sort_indices(
+            numbered,
+            sort_keys=[(key, "ascending"), ("timestamp", "ascending"), ("_row", "ascending")],
+        )
+        return edges.take(order)
+
+    from_keys = edges["from_key"].combine_chunks()
+    to_keys = edges["to_key"].combine_chunks()
+    keys = pc.unique(pa.concat_arrays([from_keys, to_keys]))
+    keys = keys.take(pc.sort_indices(keys))
+
+    pairs = edges.group_by(["from_key", "to_key"]).aggregate([])
+    pairs = pairs.filter(pc.not_equal(pairs["from_key"], pairs["to_key"]))
+    distinct_out = pairs.group_by("from_key").aggregate([("to_key", "count")])
+    distinct_in = pairs.group_by("to_key").aggregate([("from_key", "count")])
+    with_amount = edges.filter(
+        pc.and_(
+            pc.not_equal(edges["from_key"], edges["to_key"]),
+            pc.is_valid(edges["amount"]),
+        )
+    )
+    max_amount = with_amount.group_by("from_key").aggregate([("amount", "max")])
+
+    def _aligned(names: pa.ChunkedArray, values: pa.ChunkedArray) -> np.ndarray:
+        out = np.zeros(len(keys), dtype=np.int64)
+        idx = pc.index_in(names, value_set=keys).to_numpy(zero_copy_only=False)
+        out[idx] = values.to_numpy(zero_copy_only=False)
+        return out
+
+    max_values = np.zeros(len(keys), dtype=np.float64)
+    has_max = np.zeros(len(keys), dtype=bool)
+    if max_amount.num_rows:
+        idx = pc.index_in(max_amount["from_key"], value_set=keys).to_numpy(zero_copy_only=False)
+        max_values[idx] = max_amount["amount_max"].to_numpy(zero_copy_only=False)
+        has_max[idx] = True
+    nodes = pa.table(
+        {
+            "key": keys,
+            "distinct_out": _aligned(distinct_out["from_key"], distinct_out["to_key_count"]),
+            "distinct_in": _aligned(distinct_in["to_key"], distinct_in["from_key_count"]),
+            "max_amount_out": pa.array(max_values, mask=~has_max),
+        }
+    )
+    return _by("from_key"), _by("to_key"), nodes
+
+
+def _grouped_from_sorted(
+    table: pa.Table, key_col: str, columns: tuple[str, ...]
+) -> tuple[pa.Table, dict[str, int]]:
+    """List view of a table sorted by ``key_col``: one row per key run."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    encoded = pc.run_end_encode(table[key_col].combine_chunks())
+    run_keys = encoded.values
+    key_to_idx = {k: i for i, k in enumerate(run_keys.to_pylist())}
+    if len(key_to_idx) != len(run_keys):
+        raise ValueError(
+            f"edge copy sorted by {key_col!r} has a key in more than one run; "
+            "the sorted adjacency is stale or corrupt, rebuild the sphere"
+        )
+    run_ends = encoded.run_ends.to_numpy(zero_copy_only=False)
+    offsets = pa.array(np.concatenate([[0], run_ends]).astype(np.int32))
+    grouped = {key_col: run_keys}
+    for name in columns:
+        grouped[f"{name}_list"] = pa.ListArray.from_arrays(offsets, table[name].combine_chunks())
+    return pa.table(grouped), key_to_idx
+
+
 @dataclass
 class AdjacencyIndex:
     """Directed adjacency index with O(1) per-key lookup.
@@ -128,13 +270,14 @@ class AdjacencyIndex:
     _in_key_to_idx: dict[str, int] = field(repr=False)
     _nodes: set[str] = field(repr=False)
     _edge_count: int = 0
-    _pair_counts: dict[tuple[str, str], int] | None = field(default=None, repr=False)
+    _pair_counts: Mapping[tuple[str, str], int] | None = field(default=None, repr=False)
     _out_cache: dict[str, list[EdgeTuple]] = field(default_factory=dict, repr=False)
     _in_cache: dict[str, list[EdgeTuple]] = field(default_factory=dict, repr=False)
     _out_distinct_count: dict[str, int] = field(default_factory=dict, repr=False)
     _in_distinct_count: dict[str, int] = field(default_factory=dict, repr=False)
     _out_max_amount_excl_self: dict[str, float] = field(default_factory=dict, repr=False)
     _sorted_out_keys: list[str] | None = field(default=None, repr=False)
+    _window_views: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
 
     def sorted_out_keys(self) -> list[str]:
         """Every key with outgoing edges, sorted; computed once per index."""
@@ -185,6 +328,50 @@ class AdjacencyIndex:
         if table.num_rows == 0:
             return cls._empty()
         return cls._from_table(table)
+
+    @classmethod
+    def from_sorted(
+        cls, out_table: pa.Table, in_table: pa.Table, nodes: pa.Table
+    ) -> AdjacencyIndex:
+        """Index over the key-sorted edge copies and node stats a build writes
+        (see :func:`sorted_adjacency_tables`); same content as :meth:`from_table`,
+        keys in sorted order. Raises ``ValueError`` when a copy is not sorted
+        by its key."""
+        if out_table.num_rows == 0:
+            return cls._empty()
+        import numpy as np
+        import pyarrow.compute as pc
+
+        out_grouped, out_key_to_idx = _grouped_from_sorted(
+            out_table, "from_key", ("to_key", "timestamp", "amount", "event_key")
+        )
+        in_grouped, in_key_to_idx = _grouped_from_sorted(
+            in_table, "to_key", ("from_key", "timestamp", "amount", "event_key")
+        )
+        keys = nodes["key"].to_pylist()
+
+        def _counts(column: str) -> dict[str, int]:
+            values = nodes[column].to_numpy(zero_copy_only=False)
+            idx = np.flatnonzero(values)
+            return dict(zip([keys[i] for i in idx], values[idx].tolist(), strict=True))
+
+        has_max = pc.is_valid(nodes["max_amount_out"]).to_numpy(zero_copy_only=False)
+        max_idx = np.flatnonzero(has_max)
+        max_values = nodes["max_amount_out"].to_numpy(zero_copy_only=False)
+        return cls(
+            _out_grouped=out_grouped,
+            _out_key_to_idx=out_key_to_idx,
+            _in_grouped=in_grouped,
+            _in_key_to_idx=in_key_to_idx,
+            _nodes=set(keys),
+            _edge_count=out_table.num_rows,
+            _pair_counts=_LazyPairCounts(out_grouped["to_key_list"], out_key_to_idx),
+            _out_distinct_count=_counts("distinct_out"),
+            _in_distinct_count=_counts("distinct_in"),
+            _out_max_amount_excl_self=dict(
+                zip([keys[i] for i in max_idx], max_values[max_idx].tolist(), strict=True)
+            ),
+        )
 
     @classmethod
     def _empty(cls) -> AdjacencyIndex:
@@ -379,6 +566,57 @@ class AdjacencyIndex:
             return edges
         return self._temporal_slice(edges, ts_from, ts_to)
 
+    def _window_view(self, side: str) -> dict[str, Any]:
+        """Flat per-column values and list offsets of one side, built once.
+
+        Each key's rows are in timestamp order (finite ascending, then NaN,
+        then null), so a window is one contiguous run found by binary search.
+        """
+        view = self._window_views.get(side)
+        if view is None:
+            grouped = self._out_grouped if side == "out" else self._in_grouped
+            view = {}
+            for name in grouped.column_names:
+                if name.endswith("_list"):
+                    lists = grouped[name].combine_chunks()
+                    view[name] = (lists.offsets.to_numpy(), lists.values)
+            ts_offsets, ts_values = view["timestamp_list"]
+            import pyarrow as pa
+
+            stamps = ts_values.cast(pa.float64()).to_numpy(zero_copy_only=False)
+            view["ts"] = (ts_offsets, stamps)
+            self._window_views[side] = view
+        return view
+
+    def _window_read(
+        self,
+        side: str,
+        idx: int,
+        columns: tuple[str, ...],
+        ts_min: float | None,
+        ts_max: float | None,
+    ) -> dict[str, list[Any]]:
+        import numpy as np
+
+        view = self._window_view(side)
+        ts_offsets, ts = view["ts"]
+        start = int(ts_offsets[idx])
+        end = int(ts_offsets[idx + 1])
+        lo, hi = 0, end - start
+        if ts_min is not None or ts_max is not None:
+            # Any bound drops null / NaN stamps, which sort last.
+            stamps = ts[start:end]
+            if ts_min is not None:
+                lo = int(np.searchsorted(stamps, ts_min, side="left"))
+            upper = np.inf if ts_max is None else ts_max
+            hi = max(lo, int(np.searchsorted(stamps, upper, side="right")))
+        result: dict[str, list[Any]] = {}
+        for col in columns:
+            offsets, values = view[f"{col}_list"]
+            first = int(offsets[idx])
+            result[col] = values.slice(first + lo, hi - lo).to_pylist()
+        return result
+
     def neighbors_out_window(
         self,
         key: str,
@@ -393,8 +631,8 @@ class AdjacencyIndex:
         columns (e.g. amount, event_key) are NEVER materialized.
 
         Faster than `neighbors_out` for callers that need only a subset of
-        columns or a windowed slice — skips `as_py` on unused columns and uses
-        pyarrow C++ filter for the window predicate. Always available cols:
+        columns or a windowed slice — skips `as_py` on unused columns and finds
+        the window by binary search over the time-ordered list. Always available cols:
         ``to_key``, ``timestamp``, ``amount``, ``event_key``.
         """
         valid = {"to_key", "timestamp", "amount", "event_key"}
@@ -406,21 +644,7 @@ class AdjacencyIndex:
         idx = self._out_key_to_idx.get(key)
         if idx is None:
             return {col: [] for col in columns}
-        import pyarrow.compute as pc
-
-        ts_array = self._out_grouped["timestamp_list"][idx].values
-        mask = pc.greater_equal(ts_array, ts_min) if ts_min is not None else None
-        if ts_max is not None:
-            below = pc.less_equal(ts_array, ts_max)
-            mask = below if mask is None else pc.and_(mask, below)
-        result: dict[str, list[Any]] = {}
-        for col in columns:
-            list_col_name = f"{col}_list"
-            arr = self._out_grouped[list_col_name][idx].values
-            if mask is not None:
-                arr = arr.filter(mask)
-            result[col] = arr.to_pylist()
-        return result
+        return self._window_read("out", idx, columns, ts_min, ts_max)
 
     def neighbors_in_window(
         self,
@@ -436,8 +660,8 @@ class AdjacencyIndex:
         columns (e.g. amount, event_key) are NEVER materialized.
 
         Faster than `neighbors_in` for callers that need only a subset of
-        columns or a windowed slice — skips `as_py` on unused columns and uses
-        pyarrow C++ filter for the window predicate. Always available cols:
+        columns or a windowed slice — skips `as_py` on unused columns and finds
+        the window by binary search over the time-ordered list. Always available cols:
         ``from_key``, ``timestamp``, ``amount``, ``event_key``.
         """
         valid = {"from_key", "timestamp", "amount", "event_key"}
@@ -449,21 +673,7 @@ class AdjacencyIndex:
         idx = self._in_key_to_idx.get(key)
         if idx is None:
             return {col: [] for col in columns}
-        import pyarrow.compute as pc
-
-        ts_array = self._in_grouped["timestamp_list"][idx].values
-        mask = pc.greater_equal(ts_array, ts_min) if ts_min is not None else None
-        if ts_max is not None:
-            below = pc.less_equal(ts_array, ts_max)
-            mask = below if mask is None else pc.and_(mask, below)
-        result: dict[str, list[Any]] = {}
-        for col in columns:
-            list_col_name = f"{col}_list"
-            arr = self._in_grouped[list_col_name][idx].values
-            if mask is not None:
-                arr = arr.filter(mask)
-            result[col] = arr.to_pylist()
-        return result
+        return self._window_read("in", idx, columns, ts_min, ts_max)
 
     def neighbors_all(
         self,
@@ -522,7 +732,7 @@ class AdjacencyIndex:
     def edge_count(self) -> int:
         return self._edge_count
 
-    def pair_counts(self) -> dict[tuple[str, str], int]:
+    def pair_counts(self) -> Mapping[tuple[str, str], int]:
         if self._pair_counts is not None:
             return self._pair_counts
         counts: dict[tuple[str, str], int] = {}

@@ -8,6 +8,7 @@ import dataclasses
 import logging
 import math
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -5609,7 +5610,7 @@ class GDSNavigator:
         min_k: int | None = None,
         k: int = 4,
         direction: str = "forward",
-        min_m: int = 3,
+        min_m: int = 2,
     ) -> dict[str, Any]:
         """Score the best ``motif_type`` instance seeded at ``entity_key``.
 
@@ -5629,7 +5630,7 @@ class GDSNavigator:
         when ``None``). ``direction`` ("forward" or "backward") chooses
         which side of a ``split_recombine`` diamond ``entity_key`` plays;
         ignored for other motif types. ``min_m`` sets the second cardinality
-        of a ``bipartite_burst`` K_{k,m} subgraph (default 3); ignored for
+        of a ``bipartite_burst`` K_{k,m} subgraph (default 2); ignored for
         other motif types.
         """
         if motif_type not in self._motif_registry:
@@ -5789,7 +5790,7 @@ class GDSNavigator:
         amt2_max: float = 10000.0,
         k: int = 4,
         direction: str = "forward",
-        min_m: int = 3,
+        min_m: int = 2,
     ) -> list[dict[str, Any]]:
         """Rank ``motif_type`` instances across the pattern by score, desc.
 
@@ -5933,7 +5934,7 @@ class GDSNavigator:
         self,
         edges: list[tuple[str, str]],
         delta_map: dict[str, np.ndarray],
-        pair_counts: dict[tuple[str, str], int],
+        pair_counts: Mapping[tuple[str, str], int],
         *,
         event_factors: list[float] | None = None,
     ) -> dict[str, Any] | None:
@@ -6008,7 +6009,7 @@ class GDSNavigator:
         amt2_max: float = 10000.0,
         k: int = 4,
         direction: str = "forward",
-        min_m: int = 3,
+        min_m: int = 2,
     ) -> list[dict[str, Any]]:
         graph_pid = self._resolve_motif_graph_pid(pattern_id)
         version = self._resolve_version(pattern_id)
@@ -6025,7 +6026,7 @@ class GDSNavigator:
             )
             else 3
         )
-        effective_min_m = min_m if min_m is not None else 3
+        effective_min_m = min_m if min_m is not None else 2
 
         active_seeds = self._active_seeds_for_motif(
             adj,
@@ -6164,32 +6165,34 @@ class GDSNavigator:
         effective_min_k: int,
         amt1_min: float = 10000.0,
         direction: str = "forward",
-        min_m: int = 3,
+        min_m: int = 2,
     ) -> list[str]:
-        all_seeds_set = set(all_seeds)
+        # Ordered dedup: the first seed to reach a motif is the one it is
+        # reported under, so iteration must not follow string hashing.
+        ordered_seeds = dict.fromkeys(all_seeds)
         if motif_type in {"cycle_2", "cycle_3"}:
-            return [s for s in (set(adj._out.keys()) & set(adj._in.keys())) if s in all_seeds_set]
+            return [s for s in ordered_seeds if s in adj._out and s in adj._in]
         if motif_type == "fan_out":
-            return [s for s in all_seeds_set if adj.distinct_neighbors_out(s) >= effective_min_k]
+            return [s for s in ordered_seeds if adj.distinct_neighbors_out(s) >= effective_min_k]
         if motif_type == "fan_in":
-            return [s for s in all_seeds_set if adj.distinct_neighbors_in(s) >= effective_min_k]
+            return [s for s in ordered_seeds if adj.distinct_neighbors_in(s) >= effective_min_k]
         if motif_type == "split_recombine":
             if direction == "forward":
                 return [
-                    s for s in all_seeds_set if adj.distinct_neighbors_out(s) >= effective_min_k
+                    s for s in ordered_seeds if adj.distinct_neighbors_out(s) >= effective_min_k
                 ]
-            return [s for s in all_seeds_set if adj.distinct_neighbors_in(s) >= effective_min_k]
+            return [s for s in ordered_seeds if adj.distinct_neighbors_in(s) >= effective_min_k]
         if motif_type == "bipartite_burst":
             return [
                 s
-                for s in all_seeds_set
+                for s in ordered_seeds
                 if adj.distinct_neighbors_out(s) >= min_m
                 or adj.distinct_neighbors_in(s) >= effective_min_k
             ]
         if motif_type == "structuring":
-            return [s for s in all_seeds_set if adj.max_amount_out_excl_self(s) >= amt1_min]
+            return [s for s in ordered_seeds if adj.max_amount_out_excl_self(s) >= amt1_min]
         if motif_type == "chain_k":
-            return [s for s in all_seeds_set if adj.distinct_neighbors_out(s) > 0]
+            return [s for s in ordered_seeds if adj.distinct_neighbors_out(s) > 0]
         return [s for s in all_seeds if s in adj._out]
 
     @staticmethod
@@ -6987,7 +6990,7 @@ class GDSNavigator:
         pattern_id: str,
         time_window_hours: int,
         min_k: int = 3,
-        min_m: int = 3,
+        min_m: int = 2,
         **_kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Complete K_{k,m} bipartite subgraph in a tight time window.
@@ -8221,9 +8224,8 @@ class GDSNavigator:
             )
 
         traj_ds = self._storage.dataset(traj_path)
-        escaped = primary_key.replace("'", "''")
         query_row = traj_ds.scanner(
-            filter=f"primary_key = '{escaped}'",
+            filter=pc.field("primary_key") == primary_key,
             columns=["trajectory_vector", "num_slices"],
         ).to_table()
         if query_row.num_rows == 0:

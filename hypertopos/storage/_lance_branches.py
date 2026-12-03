@@ -105,6 +105,8 @@ def _key_for(rel: str) -> str | None:
             return f"temporal:{pid}"
         case ["edges", pid, "data.lance"]:
             return f"edges:{pid}"
+        case ["edges", pid, "by_from.lance" | "by_to.lance" | "nodes.lance"]:
+            return f"edges_{name.removesuffix('.lance')}:{pid}"
         case ["points", line, version, "data.lance"] if version.startswith("v="):
             return f"points:{line}:{version[2:]}"
         case ["forecast", "population", pid, "data.lance"]:

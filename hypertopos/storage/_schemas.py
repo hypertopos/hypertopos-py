@@ -73,6 +73,10 @@ EDGE_TABLE_SCHEMA = pa.schema(
     ]
 )
 
+# Schema-metadata key on the sorted edge copies (by_from / by_to / nodes):
+# the edge table (data.lance) version they were made from.
+SORTED_ADJACENCY_SOURCE_KEY = "source_edges_version"
+
 # Per-edge derived dimensions sidecar — written at build time per event pattern
 # whose YAML declares an edge_dimensions: block. Joined to the polygon table
 # on event_key. Forward-compatible with the planned HopPredicate query API

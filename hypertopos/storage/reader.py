@@ -153,11 +153,44 @@ class GDSReader:
         if pattern_id not in self._adjacency_cache:
             from hypertopos.engine.adjacency import AdjacencyIndex
 
-            self._adjacency_cache[pattern_id] = AdjacencyIndex.from_lance(
-                self,
-                pattern_id,
-            )
+            sorted_tables = self._read_sorted_adjacency(pattern_id)
+            if sorted_tables is not None:
+                adjacency = AdjacencyIndex.from_sorted(*sorted_tables)
+            else:
+                adjacency = AdjacencyIndex.from_lance(self, pattern_id)
+            self._adjacency_cache[pattern_id] = adjacency
         return self._adjacency_cache[pattern_id]
+
+    def _read_sorted_adjacency(self, pattern_id: str) -> tuple[pa.Table, ...] | None:
+        """The key-sorted edge copies and node stats a build writes, or None.
+
+        None when any of them is missing (a sphere built before they existed),
+        not pinned with a snapshot, or made from another version of the edge
+        table than the one read (after ``append_edges``, a failed rewrite, or
+        a rewrite by a writer that does not write them): the adjacency is then
+        built from the edge table at its pinned version.
+        """
+        from hypertopos.storage._schemas import SORTED_ADJACENCY_SOURCE_KEY
+
+        edges_dir = self._base / "edges" / pattern_id
+        paths = {
+            f"edges_{name}:{pattern_id}": edges_dir / f"{name}.lance"
+            for name in ("by_from", "by_to", "nodes")
+        }
+        if not all(path.exists() for path in paths.values()):
+            return None
+        if self._pinned_lance_versions and not all(
+            key in self._pinned_lance_versions for key in paths
+        ):
+            return None
+        edges_version = str(self._open(f"edges:{pattern_id}", edges_dir / "data.lance").version)
+        datasets = [self._open(key, path) for key, path in paths.items()]
+        stamp = SORTED_ADJACENCY_SOURCE_KEY.encode()
+        if any(
+            (ds.schema.metadata or {}).get(stamp, b"").decode() != edges_version for ds in datasets
+        ):
+            return None
+        return tuple(ds.to_table() for ds in datasets)
 
     def sphere_json_text(self) -> str:
         """sphere.json as captured by the session snapshot, or read live without one."""
@@ -275,6 +308,9 @@ class GDSReader:
                 f"geometry/{pattern_id}/data.lance",
                 f"temporal/{pattern_id}/data.lance",
                 f"edges/{pattern_id}/data.lance",
+                f"edges/{pattern_id}/by_from.lance",
+                f"edges/{pattern_id}/by_to.lance",
+                f"edges/{pattern_id}/nodes.lance",
                 f"forecast/population/{pattern_id}/data.lance",
                 f"_gds_meta/edge_features/{pattern_id}/data.lance",
                 f"_gds_meta/trajectory/{pattern_id}.lance",
@@ -757,16 +793,17 @@ class GDSReader:
                 pattern_id=pattern_id,
             )
         else:
-            pk_filter: str | None = None
-            if primary_key is not None:
-                escaped_pk = primary_key.replace("'", "''")
-                pk_filter = f"primary_key = '{escaped_pk}'"
-            elif primary_keys is not None:
-                quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in primary_keys)
-                pk_filter = f"primary_key IN ({quoted or "''"})"
-            combined = (
-                f"({pk_filter}) AND ({filter})" if pk_filter and filter else pk_filter or filter
-            )
+            from hypertopos.storage._filters import keys_in
+
+            combined: str | pc.Expression | None = filter
+            keys = [primary_key] if primary_key is not None else primary_keys
+            if keys is not None and filter is None:
+                combined = keys_in("primary_key", keys)
+            elif keys is not None:
+                # Lance takes one filter, text or expression: next to a text
+                # filter the keys stay text.
+                quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
+                combined = f"(primary_key IN ({quoted or "''"})) AND ({filter})"
             # Pass cache_key only for pure single-key reads with no extra
             # filter and no MVCC pinning (pinned row IDs may differ across versions).
             row_id_cache_key: tuple[str, int, str] | None = (
@@ -1236,11 +1273,12 @@ class GDSReader:
         proj_cols = None
         if columns:
             proj_cols = list(dict.fromkeys(["primary_key"] + columns))
-        escaped = [k.replace("'", "''") for k in primary_keys]
-        pk_in = ", ".join(f"'{k}'" for k in escaped)
+        from hypertopos.storage._filters import key_filter
+
+        key_type = ds.schema.field("primary_key").type
         try:
             return ds.scanner(
-                filter=f"primary_key IN ({pk_in})",
+                filter=key_filter("primary_key", primary_keys, key_type),
                 columns=proj_cols,
             ).to_table()
         except _RECOVERABLE_READ_ERRORS:
@@ -1248,9 +1286,8 @@ class GDSReader:
             # scan is unsupported (corrupt/legacy index). One scan per key.
             tables: list[pa.Table] = []
             for key in primary_keys:
-                esc = key.replace("'", "''")
                 try:
-                    res = ds.scanner(filter=f"primary_key = '{esc}'").to_table()
+                    res = ds.scanner(filter=key_filter("primary_key", [key], key_type)).to_table()
                 except _RECOVERABLE_READ_ERRORS:
                     continue
                 if res.num_rows > 0:
@@ -1509,7 +1546,7 @@ class GDSReader:
         self,
         lance_path: str,
         columns: list[str] | None = None,
-        filter: str | None = None,
+        filter: str | pc.Expression | None = None,
         lance_version: Pin | None = None,
         cache_key: tuple[str, int, str] | None = None,
     ) -> pa.Table:
@@ -1773,19 +1810,21 @@ class GDSReader:
         ds = self._open(f"edges:{pattern_id}", lance_path)
 
         # Build filter expression
-        parts: list[str] = []
-        if from_keys is not None:
-            escaped = ", ".join(f"'{k.replace(chr(39), chr(39) * 2)}'" for k in from_keys)
-            parts.append(f"from_key IN ({escaped})")
-        if to_keys is not None:
-            escaped = ", ".join(f"'{k.replace(chr(39), chr(39) * 2)}'" for k in to_keys)
-            parts.append(f"to_key IN ({escaped})")
-        if timestamp_from is not None:
-            parts.append(f"timestamp >= {timestamp_from}")
-        if timestamp_to is not None:
-            parts.append(f"timestamp <= {timestamp_to}")
+        from hypertopos.storage._filters import keys_in
 
-        filter_expr = " AND ".join(parts) if parts else None
+        parts: list[pc.Expression] = []
+        if from_keys is not None:
+            parts.append(keys_in("from_key", from_keys))
+        if to_keys is not None:
+            parts.append(keys_in("to_key", to_keys))
+        if timestamp_from is not None:
+            parts.append(pc.field("timestamp") >= timestamp_from)
+        if timestamp_to is not None:
+            parts.append(pc.field("timestamp") <= timestamp_to)
+
+        filter_expr: pc.Expression | None = None
+        for part in parts:
+            filter_expr = part if filter_expr is None else filter_expr & part
         scanner = ds.scanner(columns=columns, filter=filter_expr)
         return scanner.to_table()
 

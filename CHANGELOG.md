@@ -7,6 +7,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-03
+
+### Changed
+
+- Reads and deletes by a list of keys (polygon and point lookups, edge reads by account, incremental-update deletes) pass the keys to Lance as typed values instead of a built SQL `IN (...)` string: faster on large key lists, and keys containing quotes need no escaping.
+- `bipartite_burst` motifs need at least 2 sinks by default (`min_m=2`, was 3) in `score_motif` and `find_high_potential_motifs`, so a ranking on an ordinary transaction graph returns coordinated bursts instead of an almost empty list. Pass `min_m=3` for the previous stricter shape.
+- The first motif, chain or graph call of a session on a large edge table starts much faster: the build now stores the edges sorted by source and by target together with per-node neighbour stats, and the adjacency index opens from them instead of grouping every edge. Rebuild the sphere to get it; spheres built earlier keep working unchanged.
+
+### Fixed
+
+- `find_high_potential_motifs` with `motif_type="bipartite_burst"` is faster on large patterns again: time-window reads of an account's edges are cut from its time-ordered edge list instead of being filtered row by row. Results are unchanged.
+- The documented default of `graph_features.features` / `add_graph_features(features=...)` is corrected: without a list, the four cheap features (`in_degree`, `out_degree`, `reciprocity`, `counterpart_overlap`) are computed, not all nine; the docstring now also lists the five graph-algorithm features.
+- `find_high_potential_motifs` reports each motif under the same `seed` account on every run, and motifs with tied scores keep the same order; before, both could change from one process to the next.
+
 ## [0.13.0] — 2026-12-02
 
 ### Added

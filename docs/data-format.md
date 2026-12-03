@@ -39,7 +39,10 @@ gds_{sphere_id}/
 │   └── ...
 ├── edges/
 │   ├── {pattern_id}/
-│   │   └── data.lance           # anchor-to-anchor edge table (Lance, BTREE indexed)
+│   │   ├── data.lance           # anchor-to-anchor edge table (Lance, BTREE indexed)
+│   │   ├── by_from.lance        # the same rows sorted by from_key, then timestamp
+│   │   ├── by_to.lance          # the same rows sorted by to_key, then timestamp
+│   │   └── nodes.lance          # per-node neighbour counts and max out-amount
 │   └── ...
 └── temporal/
     ├── {pattern_id}/
@@ -173,6 +176,16 @@ Single Lance dataset per pattern. Calibration epochs are not separate directorie
 | `amount` | float64 | Numeric value (nullable) |
 
 Emitted automatically for event patterns with 2+ FK relations to the same anchor line, or explicitly via YAML `edge_table` config. Skipped with `--no-edges` CLI flag. The dataset carries BTREE indexes on `from_key` and `to_key` for O(log n) lookups at any scale.
+
+Next to it the build writes the data the in-memory adjacency index (behind the motif, chain and graph tools) opens from, so the first graph call of a session reads it instead of grouping every edge:
+
+| Dataset | Content |
+|---------|---------|
+| `by_from.lance` | The edge rows (same five columns) sorted by `from_key`, then `timestamp` (ascending; NaN, then null last), then edge-table row order |
+| `by_to.lance` | The same rows sorted by `to_key`, then `timestamp`, then edge-table row order |
+| `nodes.lance` | One row per node key (sorted): `key` (string), `distinct_out` / `distinct_in` (int64, distinct neighbours excluding self-loops), `max_amount_out` (float64, largest out-amount excluding self-loops and null amounts; null when there is none) |
+
+Each of the three records, in its schema metadata (`source_edges_version`), the `data.lance` version it was made from. A sphere without these datasets (built before they existed), or whose datasets were made from another `data.lance` version (after `GDSWriter.append_edges`, or after the edge table was rewritten without them), builds the index from `data.lance` instead, with the same result. Sessions pin them with the edge table, so a session never mixes versions.
 
 ### Edge features (`_gds_meta/edge_features/{pattern_id}/data.lance`)
 

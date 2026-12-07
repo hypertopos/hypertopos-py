@@ -651,6 +651,7 @@ class _PatternReg:
     score_axes: tuple[str, ...] = AXES_DEFAULT
     score_per_group: bool = False  # one calibrated score reference per group
     score_min_group_size: int | None = None  # pooling size of those groups (None: derived)
+    calibrated_at: datetime | None = None  # when the reference was fitted (None: at build)
     event_dimensions: list[EventDimSpec] = field(default_factory=list)
     description: str | None = None
     edge_table: EdgeTableConfig | None = None  # None = auto-detect or skip
@@ -710,7 +711,7 @@ class PopulationStats:
     theta_per_dim: np.ndarray | None = None
     dim_block_names: list[str] = field(default_factory=list)
     dim_block_stats: dict[str, Any] | None = None
-    theta_sensitivity: dict[str, dict[str, float]] | None = None
+    theta_sensitivity: dict[str, dict[str, float | None]] | None = None
     # Per-entity values for aggregated edge dims, (N, n_agg_cols) float32.
     # None when the pattern declares no edge_dim_aggregations.
     # Parallel label list — canonical "{dim}_{agg}" names in column order,
@@ -758,7 +759,7 @@ class PatternBuildResult:
     dim_block_names: list[str] = field(default_factory=list)
     dim_block_stats: dict[str, Any] | None = None
     edge_dim_thresholds: dict[str, float] | None = None
-    theta_sensitivity: dict[str, dict[str, float]] | None = None
+    theta_sensitivity: dict[str, dict[str, float | None]] | None = None
     reference: Reference | None = None
     grouped_reference: GroupedReference | None = None
     # Edge-derived per-event dim names — populated on event patterns with
@@ -814,6 +815,18 @@ def _bucket_timestamps_us(min_ts: float, win_secs: float, buckets: np.ndarray) -
     micros[carry] -= 1e6
     whole[carry] += 1
     out: np.ndarray = whole.astype(np.int64) * 1_000_000 + micros.astype(np.int64)
+    return out
+
+
+def _window_members(window_shapes: np.ndarray, varying: np.ndarray) -> np.ndarray:
+    """Entities with activity in one window (the rule of ``active_window_rows``).
+
+    ``window_shapes`` is ``(n, D)``; ``varying`` is ``(n, D)``: which dims change
+    across each entity's windows. Broadcast dims do not make an entity active; an
+    entity with no varying dim counts in every window where it holds a value.
+    """
+    nonzero = window_shapes != 0
+    out: np.ndarray = (nonzero & varying).any(axis=1) | (~varying.any(axis=1) & nonzero.any(axis=1))
     return out
 
 
@@ -969,6 +982,9 @@ class GDSBuilder:
         # _write_calibration_epoch_for_pattern. Each thread writes a distinct
         # pattern_id key, so plain assignment is safe under ThreadPoolExecutor.
         self._calibration_state: dict[str, dict[str, Any]] = {}
+        # Time of the last event each pattern's temporal windows were built
+        # from (sphere.json ``temporal_data_end``); one key per thread.
+        self._temporal_data_end: dict[str, datetime] = {}
         # Per-pattern edge_dim_aggregations thresholds populated during the
         # population-stats dispatch when the anchor pattern declares
         # `edge_dim_aggregations:`. Keyed by anchor pattern_id, value is the
@@ -1012,18 +1028,18 @@ class GDSBuilder:
 
         # A relation's sphere.yaml display_name is its role once the sphere is
         # read back, so label it the same way the runtime pattern will.
+        rest = [ed.display_name or ed.column for ed in pat.event_dimensions]
+        rest.extend(ps.edge_dim_names)
+        rest.extend(ps.prop_columns)
+        rest.extend(ps.edge_dim_agg_labels)
         labels: list[str] = relation_dim_labels(
             [
                 SimpleNamespace(line_id=r.line_id, display_name=None, role=r.display_name)
                 for r in pat.relations
-            ]
+            ],
+            reserved=set(rest),
         )
-        for ed in pat.event_dimensions:
-            labels.append(ed.display_name or ed.column)
-        labels.extend(ps.edge_dim_names)
-        labels.extend(ps.prop_columns)
-        labels.extend(ps.edge_dim_agg_labels)
-        return labels
+        return labels + rest
 
     def _run_label_aware_calibration(
         self,
@@ -1240,6 +1256,7 @@ class GDSBuilder:
         conformance_rules: list[Any] | None = None,
         score_per_group: bool = False,
         score_min_group_size: int | None = None,
+        calibrated_at: datetime | None = None,
     ) -> GDSBuilder:
         _VALID_DW = ("auto", "kurtosis", "uniform")
         if isinstance(dimension_weights, str) and dimension_weights not in _VALID_DW:
@@ -1263,6 +1280,7 @@ class GDSBuilder:
             score_axes=axes,
             score_per_group=score_per_group,
             score_min_group_size=score_min_group_size,
+            calibrated_at=calibrated_at,
             description=description,
             edge_table=edge_table,
             bootstrap_iterations=bootstrap_iterations,
@@ -2496,6 +2514,10 @@ class GDSBuilder:
             # come from that group's reference). Theta and per-group theta stay
             # stored but do not flag.
             is_anomaly_arr = _score_is_anomaly(conformal_p, pat.anomaly_percentile)
+        elif gmm_components_result is not None:
+            # The mixture component each row was measured and flagged in, so a
+            # reader takes its evidence against the same component.
+            score_group = gmm_assignments.astype(str)
 
         # 7b. Bregman-based anomaly flag — computed and stored on
         #     PopulationStats for downstream use (geometry columns, navigator),
@@ -3351,6 +3373,8 @@ class GDSBuilder:
                     names: list[str] = [r.line_id for r in pat.relations]
                     names += [e.column for e in pat.event_dimensions]
                     names += pbr.prop_columns
+                    if dim_idx not in names and f"_d_{dim_idx}" in names:
+                        dim_idx = f"_d_{dim_idx}"
                     if dim_idx not in names:
                         raise ValueError(
                             f"Alias '{alias_id}': dimension '{dim_idx}' "
@@ -3722,11 +3746,15 @@ class GDSBuilder:
                 "population_size": pbr.population_size,
                 "anomaly_percentile": float(pat.anomaly_percentile),
                 "computed_at": now_str,
-                "last_calibrated_at": now_str,
+                "last_calibrated_at": (
+                    pat.calibrated_at.isoformat() if pat.calibrated_at is not None else now_str
+                ),
                 "prop_columns": pbr.prop_columns,
                 "excluded_properties": pbr.excluded_properties,
                 **({"edge_dim_names": list(pbr.edge_dim_names)} if pbr.edge_dim_names else {}),
             }
+            if pat_id in self._temporal_data_end:
+                pat_dict["temporal_data_end"] = self._temporal_data_end[pat_id].isoformat()
             if pbr.dim_block_names:
                 pat_dict["dim_block_names"] = pbr.dim_block_names
             if pbr.dim_block_stats:
@@ -4450,6 +4478,7 @@ class GDSBuilder:
                         ctx["window_secs"],
                         temporal_writer,
                     )
+                    self._temporal_data_end[pat_id] = datetime.fromtimestamp(ctx["max_ts"], tz=UTC)
                 return pat_id, stats
 
             event_items_p = [
@@ -4684,7 +4713,7 @@ class GDSBuilder:
             gmm_components=gmm_components_json,
             edge_max=edge_max_arr,
             computed_at=now,
-            last_calibrated_at=now,
+            last_calibrated_at=pat.calibrated_at or now,
             edge_dim_thresholds=self._edge_dim_thresholds.get(pat.pattern_id),
             theta_sensitivity=pbr.theta_sensitivity,
         )
@@ -4737,8 +4766,8 @@ class GDSBuilder:
                     )
                 event_line_id = event_lines[0]
 
-            event_table, bucket_np, n_buckets, min_ts, window_secs = self._parse_event_buckets(
-                self._lines[event_line_id].table, time_col, time_window
+            event_table, bucket_np, n_buckets, min_ts, window_secs, max_ts = (
+                self._parse_event_buckets(self._lines[event_line_id].table, time_col, time_window)
             )
             if n_buckets == 0:
                 continue
@@ -4749,6 +4778,7 @@ class GDSBuilder:
                 "n_buckets": n_buckets,
                 "min_ts": min_ts,
                 "window_secs": window_secs,
+                "max_ts": max_ts,
             }
 
             # Map to target patterns
@@ -6565,11 +6595,12 @@ class GDSBuilder:
         event_table: pa.Table,
         time_col: str,
         time_window: str,
-    ) -> tuple[pa.Table, np.ndarray, int, float, float]:
+    ) -> tuple[pa.Table, np.ndarray, int, float, float, float]:
         """Parse timestamps into bucket indices.
 
         Events without a timestamp are dropped. Returns (event_table, bucket_np,
-        n_buckets, min_ts, window_secs); ``bucket_np`` aligns with the returned table.
+        n_buckets, min_ts, window_secs, max_ts); ``bucket_np`` aligns with the
+        returned table, ``max_ts`` is the time of the last event.
         """
         from hypertopos.builder.derived import _parse_time_window
         from hypertopos.utils.time import to_epoch_seconds
@@ -6582,7 +6613,7 @@ class GDSBuilder:
         window_secs = _parse_time_window(time_window)
         min_ts = pc.min(epoch_arr).as_py()
         if min_ts is None:
-            return event_table, np.array([], dtype=np.int64), 0, 0.0, window_secs
+            return event_table, np.array([], dtype=np.int64), 0, 0.0, window_secs, 0.0
         diff = pc.subtract(epoch_arr, min_ts)
         bucket_arr = pc.cast(
             pc.floor(pc.divide(pc.cast(diff, pa.float64()), window_secs)),
@@ -6590,7 +6621,8 @@ class GDSBuilder:
         )
         bucket_np = bucket_arr.to_numpy(zero_copy_only=False).astype(np.int64)
         n_buckets = int(bucket_np.max()) + 1
-        return event_table, bucket_np, n_buckets, min_ts, window_secs
+        max_ts = float(pc.max(epoch_arr).as_py())
+        return event_table, bucket_np, n_buckets, min_ts, window_secs, max_ts
 
     @staticmethod
     def _build_pat_meta_for_temporal(
@@ -6600,9 +6632,10 @@ class GDSBuilder:
         """Build the pattern metadata dict needed by _build_temporal_one.
 
         Produces the same keys that build_temporal() reads from sphere.json:
-        relations, prop_columns, mu, sigma_diag, theta.
+        relations, prop_columns, mu, sigma_diag, theta, score_dims.
         """
         return {
+            "score_dims": list(pbr.reference.dims) if pbr.reference is not None else None,
             "relations": [
                 {
                     "line_id": rel.line_id,
@@ -6649,6 +6682,7 @@ class GDSBuilder:
 
         relations_meta = pat_meta.get("relations", [])
         prop_columns = pat_meta.get("prop_columns", [])
+        calibrated = bool(pat_meta.get("score_dims"))
 
         anchor_line_reg = self._lines[pat.entity_line]
         anchor_table_full = anchor_line_reg.table
@@ -6734,31 +6768,30 @@ class GDSBuilder:
                     )
                 )
                 centroids: list[dict[str, Any]] = []
-                for b in range(n_buckets):
+                varying = (shape_tensor.max(axis=1) - shape_tensor.min(axis=1)) > 0
+                for b in non_empty_buckets.tolist():
                     ws = shape_tensor[:, b, :]
-                    am = np.any(ws != 0, axis=1)
+                    am = _window_members(ws, varying)
                     na = int(am.sum())
                     if na == 0:
                         continue
                     ad = _deltas(ws[am])
-                    c = ad.mean(axis=0).tolist()
-                    ar = 0.0
-                    if theta_norm > 0:
-                        nr = np.sqrt(np.einsum("ij,ij->i", ad, ad))
-                        ar = float((nr > theta_norm).sum() / len(nr))
-                    centroids.append(
-                        {
-                            "window_start": datetime.fromtimestamp(
-                                min_ts + b * window_secs, tz=UTC
-                            ),
-                            "window_end": datetime.fromtimestamp(
-                                min_ts + (b + 1) * window_secs, tz=UTC
-                            ),
-                            "centroid": c,
-                            "entity_count": na,
-                            "anomaly_rate": ar,
-                        }
-                    )
+                    row: dict[str, Any] = {
+                        "window_start": datetime.fromtimestamp(min_ts + b * window_secs, tz=UTC),
+                        "window_end": datetime.fromtimestamp(
+                            min_ts + (b + 1) * window_secs, tz=UTC
+                        ),
+                        "centroid": ad.mean(axis=0).tolist(),
+                        "entity_count": na,
+                    }
+                    if not calibrated:
+                        # theta is the verdict only without the calibrated score
+                        ar = 0.0
+                        if theta_norm > 0:
+                            nr = np.sqrt(np.einsum("ij,ij->i", ad, ad))
+                            ar = float((nr > theta_norm).sum() / len(nr))
+                        row["anomaly_rate"] = ar
+                    centroids.append(row)
                 if centroids:
                     writer.write_temporal_centroids(pat_id, centroids)
 
@@ -6859,9 +6892,10 @@ class GDSBuilder:
                     D,
                 )
 
-                for b in range(n_buckets):
+                varying = (ct.max(axis=1) - ct.min(axis=1)) > 0
+                for b in non_empty_buckets.tolist():
                     sh = ct[:, b, :]
-                    act = np.any(sh != 0, axis=1)
+                    act = _window_members(sh, varying)
                     if not act.any():
                         continue
                     ad = _deltas(sh[act])
@@ -6903,20 +6937,17 @@ class GDSBuilder:
                     if c_n_active[b] == 0:
                         continue
                     cv = (c_sum_delta[b] / c_n_active[b]).tolist()
-                    ar = float(c_n_anom[b] / c_n_active[b])
-                    centroids.append(
-                        {
-                            "window_start": datetime.fromtimestamp(
-                                min_ts + b * window_secs, tz=UTC
-                            ),
-                            "window_end": datetime.fromtimestamp(
-                                min_ts + (b + 1) * window_secs, tz=UTC
-                            ),
-                            "centroid": cv,
-                            "entity_count": int(c_n_active[b]),
-                            "anomaly_rate": ar,
-                        }
-                    )
+                    c_row: dict[str, Any] = {
+                        "window_start": datetime.fromtimestamp(min_ts + b * window_secs, tz=UTC),
+                        "window_end": datetime.fromtimestamp(
+                            min_ts + (b + 1) * window_secs, tz=UTC
+                        ),
+                        "centroid": cv,
+                        "entity_count": int(c_n_active[b]),
+                    }
+                    if not calibrated:
+                        c_row["anomaly_rate"] = float(c_n_anom[b] / c_n_active[b])
+                    centroids.append(c_row)
                 if centroids:
                     writer.write_temporal_centroids(pat_id, centroids)
 
@@ -7013,7 +7044,7 @@ class GDSBuilder:
         if event_line not in self._lines:
             raise ValueError(f"Event line '{event_line}' not registered")
         # 4-5. Parse timestamps and compute bucket IDs
-        event_table, bucket_np, n_buckets, min_ts, window_secs = self._parse_event_buckets(
+        event_table, bucket_np, n_buckets, min_ts, window_secs, max_ts = self._parse_event_buckets(
             self._lines[event_line].table, time_col, time_window
         )
         if n_buckets == 0:
@@ -7072,6 +7103,14 @@ class GDSBuilder:
                 pid, n_slices = _run_one(pat_id, pat)
                 result[pid] = n_slices
 
+        # Record the data end on every pattern whose windows were just built.
+        data_end = datetime.fromtimestamp(max_ts, tz=UTC).isoformat()
+        for pid in result:
+            if pid in sphere_data["patterns"]:
+                sphere_data["patterns"][pid]["temporal_data_end"] = data_end
+        from hypertopos.storage.writer import write_sphere_json
+
+        write_sphere_json(sphere_json_path.parent, sphere_data)
         return result
 
     @staticmethod

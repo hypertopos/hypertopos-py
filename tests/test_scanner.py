@@ -891,3 +891,22 @@ class TestRelatedCountEntitySpecific:
             )
 
         sess.__exit__(None, None, None)
+
+
+def test_sources_without_geometry_report_no_delta_norm(tmp_path):
+    """Graph and rule sources measure no geometry, so they carry no delta_norm."""
+    scanner, sess = _make_scanner_fixture(tmp_path / "points")
+    scanner.add_points_source("high_activity", "accounts", rules={"tx_out": (">=", 5)})
+    result = scanner.scan("accounts", threshold=1)
+    sess.__exit__(None, None, None)
+    rule_hits = [h.sources["high_activity"] for h in result.hits if "high_activity" in h.sources]
+    assert rule_hits
+    assert all(s.max_delta_norm is None for s in rule_hits)
+
+    scanner, sess = _make_graph_scanner_fixture(tmp_path / "graph")
+    scanner.add_graph_source("graph", "tx_pattern", contagion_threshold=0.0)
+    result = scanner.scan("accounts", threshold=1)
+    sess.__exit__(None, None, None)
+    graph_hits = [h.sources["graph"] for h in result.hits if "graph" in h.sources]
+    assert graph_hits
+    assert all(s.max_delta_norm is None for s in graph_hits)

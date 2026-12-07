@@ -25,14 +25,6 @@ def _gradient_alignment(delta_first: np.ndarray, delta_last: np.ndarray) -> floa
     return float(-np.dot(diff, delta_first) / (displacement * first_norm))
 
 
-def _drift_label(gradient_alignment: float) -> str:
-    if gradient_alignment > 0.3:
-        return "normalizing"
-    if gradient_alignment < -0.3:
-        return "deteriorating"
-    return "neutral"
-
-
 @pytest.fixture
 def nav_pi9():
     engine = MagicMock()
@@ -67,13 +59,23 @@ class TestGradientAlignmentMath:
         assert _gradient_alignment(d0, d1) == 0.0
 
     def test_label_cutoffs(self):
-        assert _drift_label(0.99) == "normalizing"
-        assert _drift_label(0.30001) == "normalizing"
-        assert _drift_label(0.29999) == "neutral"
-        assert _drift_label(0.0) == "neutral"
-        assert _drift_label(-0.29999) == "neutral"
-        assert _drift_label(-0.30001) == "deteriorating"
-        assert _drift_label(-0.99) == "deteriorating"
+        from hypertopos.navigation.navigator import _drift_direction
+
+        early = np.array([1.0, 0.0])
+
+        def label(alignment: float) -> str:
+            # a short step whose direction gives the requested alignment
+            angle = np.arccos(-alignment)
+            late = early + 0.1 * np.array([np.cos(angle), np.sin(angle)])
+            return _drift_direction(early, late)[1]
+
+        assert label(0.99) == "normalizing"
+        assert label(0.31) == "normalizing"
+        assert label(0.29) == "neutral"
+        assert label(0.0) == "neutral"
+        assert label(-0.29) == "neutral"
+        assert label(-0.31) == "deteriorating"
+        assert label(-0.99) == "deteriorating"
 
     def test_partial_inward_is_positive_less_than_one(self):
         d0 = np.array([2.0, 0.0])
@@ -105,3 +107,27 @@ class TestPi9GradientAlignmentIntegration:
                 assert label == "deteriorating"
             else:
                 assert label == "neutral"
+
+
+class TestDriftDirectionOvershoot:
+    """An entity aimed at the centre that passes it and ends further out is not normalizing."""
+
+    def test_crossing_the_centre_and_ending_further_out_deteriorates(self):
+        from hypertopos.navigation.navigator import _drift_direction
+
+        early = np.array([1.52, 0.0])
+        late = np.array([-2.82, 0.0])
+        alignment, direction = _drift_direction(early, late)
+        assert alignment == pytest.approx(1.0)
+        assert direction == "deteriorating"
+
+    def test_inward_and_closer_is_normalizing(self):
+        from hypertopos.navigation.navigator import _drift_direction
+
+        assert _drift_direction(np.array([3.0, 0.0]), np.array([1.0, 0.5]))[1] == "normalizing"
+
+    def test_outward_is_deteriorating_and_tangential_neutral(self):
+        from hypertopos.navigation.navigator import _drift_direction
+
+        assert _drift_direction(np.array([1.0, 0.0]), np.array([3.0, 0.0]))[1] == "deteriorating"
+        assert _drift_direction(np.array([1.0, 0.0]), np.array([1.0, 1.0]))[1] == "neutral"

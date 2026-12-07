@@ -175,6 +175,7 @@ def build_sphere(entities: pa.Table, calibration: FrozenCalibration, path: str) 
         score_per_group=calibration.score_per_group,
         score_min_group_size=calibration.min_group_size,
         score_axes=list(calibration.reference.axes),
+        calibrated_at=calibration.calibrated_at,
     )
     return builder.build()
 

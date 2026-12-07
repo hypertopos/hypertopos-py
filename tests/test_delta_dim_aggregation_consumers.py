@@ -606,11 +606,11 @@ def test_anomaly_summary_with_edge_dim_names_does_not_crash():
     # dim — synthesized "dim_{i}" fallbacks indicate the band-aid path
     # is still active.
     for entry in result["top_driving_dimensions"]:
-        assert isinstance(entry["label"], str)
-        assert entry["label"]
-        assert not entry["label"].startswith("dim_"), (
-            f"top driving dim {entry['dim']} fell back to a synthesized "
-            f"label {entry['label']!r} — band-aid path leaked through"
+        assert isinstance(entry["dim"], str)
+        assert entry["dim"]
+        assert not entry["dim"].startswith("dim_"), (
+            f"top driving dim fell back to a synthesized "
+            f"label {entry['dim']!r} — band-aid path leaked through"
         )
 
 

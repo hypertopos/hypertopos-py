@@ -1040,7 +1040,7 @@ class GDSWriter:
                     type=pa.int32(),
                 ),
                 "anomaly_rate": pa.array(
-                    [c.get("anomaly_rate", 0.0) for c in centroids],
+                    [c.get("anomaly_rate") for c in centroids],
                     type=pa.float32(),
                 ),
             }

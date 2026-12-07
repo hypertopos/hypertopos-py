@@ -148,3 +148,9 @@ def test_find_density_gaps_includes_raw_ranges(dg_nav):
         assert len(gap["delta_range_i"]) == 2
         assert len(gap["delta_range_j"]) == 2
         assert gap["dim_i"] != gap["dim_j"]
+
+
+def test_find_density_gaps_dim_pairs_take_both_name_forms(dg_nav):
+    bare = dg_nav.find_density_gaps(_PATTERN, dim_pairs=[("tx_count", "amount_sum")])
+    prefixed = dg_nav.find_density_gaps(_PATTERN, dim_pairs=[("_d_tx_count", "_d_amount_sum")])
+    assert bare == prefixed

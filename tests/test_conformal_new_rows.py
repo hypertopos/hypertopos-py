@@ -2,7 +2,7 @@
 # Licensed under the Business Source License 1.1 (the "License");
 # you may not use this file except in compliance with the License.
 # See LICENSE.md in the repository root for full terms.
-"""Rows scored against a stored reference keep the alarm budget.
+"""Rows scored against a stored reference: each new row is flagged with probability at most α.
 
 The reference is fitted on the population it calibrates, so a row the fit has
 not seen scores higher than a member of the same distribution. New rows are

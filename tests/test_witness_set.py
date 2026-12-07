@@ -16,7 +16,7 @@ class TestWitnessSet:
         dim_labels = ["customers", "products", "stores", "regions"]
         result = GDSEngine.witness_set(delta, theta_norm, dim_labels)
         assert result["witness_size"] == 1
-        assert result["witness_dims"][0]["label"] == "customers"
+        assert result["witness_dims"][0]["dim"] == "customers"
 
     def test_two_dimensions_needed(self):
         delta = np.array([2.5, 2.5, 0.1, 0.1], dtype=np.float32)
@@ -42,7 +42,7 @@ class TestWitnessSet:
         theta_norm = 2.5
         result = GDSEngine.anti_witness(delta, theta_norm, ["a", "b", "c", "d"])
         assert result["repair_size"] == 1
-        assert result["repair_dims"][0]["label"] == "a"
+        assert result["repair_dims"][0]["dim"] == "a"
 
     def test_anti_witness_two_dims_needed(self):
         delta = np.array([2.0, 2.0, 2.0, 0.1], dtype=np.float32)

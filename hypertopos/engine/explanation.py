@@ -7,7 +7,7 @@
 Pure numpy math for greedy max-K disjoint cover over per-dim
 anomaly contributions. Used by ``GDSNavigator.find_diverse_explanations``
 to surface K strictly disjoint hypothesis subsets, each one a small set
-of dimensions that jointly explain at least ``min_contribution_pct``
+of dimensions that jointly explain at least ``min_contribution_share``
 of the entity's anomaly mass.
 
 Pure function — no I/O, no storage access, no ``self``. Operates over
@@ -55,7 +55,7 @@ def submodular_diverse_cover(
     dim_labels: list[str],  # noqa: ARG001
     *,
     n_hypotheses: int,
-    min_contribution_pct: float = 0.10,
+    min_contribution_share: float = 0.10,
 ) -> tuple[list[set[int]], str | None]:
     """Greedy max-K strictly disjoint subsets of dim indices.
 
@@ -67,7 +67,7 @@ def submodular_diverse_cover(
       ``contributions[d]``. Add it to ``hypothesis_dims`` and drop it
       from the pool.
     - Stop adding dims once the joint share of ``hypothesis_dims``
-      clears ``min_contribution_pct``.
+      clears ``min_contribution_share``.
     - If the pool empties before the joint share clears the floor, the
       partial hypothesis is dropped and the outer loop breaks — any
       subsequent hypothesis would have strictly less mass to draw on,
@@ -82,7 +82,7 @@ def submodular_diverse_cover(
             navigator-facing return contract); ``len == D`` is the
             caller's responsibility.
         n_hypotheses: requested number of hypotheses ``K``.
-        min_contribution_pct: joint-share floor a hypothesis must clear
+        min_contribution_share: joint-share floor a hypothesis must clear
             before it is emitted, expressed as a fraction in
             ``[0, 1]``.
 
@@ -94,7 +94,7 @@ def submodular_diverse_cover(
         - ``None`` — all ``n_hypotheses`` returned.
         - ``"insufficient_diverse_mass"`` — fewer than ``n_hypotheses``
           returned because the remaining mass could not clear
-          ``min_contribution_pct``.
+          ``min_contribution_share``.
         - ``"capped_to_dim_count"`` — ``n_hypotheses`` exceeded the
           dim count and was silently capped to ``D`` before the
           greedy loop ran.
@@ -128,14 +128,14 @@ def submodular_diverse_cover(
         hypothesis_dims: set[int] = set()
         joint_mass = 0.0
 
-        while remaining_dims and joint_mass / total_mass < min_contribution_pct:
+        while remaining_dims and joint_mass / total_mass < min_contribution_share:
             best_dim = max(remaining_dims, key=lambda d: contributions[d])
             hypothesis_dims.add(best_dim)
             remaining_dims.discard(best_dim)
             joint_mass = float(contributions[sorted(hypothesis_dims)].sum())
 
         joint_share = joint_mass / total_mass if total_mass > 0.0 else 0.0
-        if joint_share + 1e-12 < min_contribution_pct:
+        if joint_share + 1e-12 < min_contribution_share:
             # Cannot clear the floor — drop the partial hypothesis and
             # stop. Any further hypothesis would have strictly less
             # mass to draw on, so it cannot clear the floor either.

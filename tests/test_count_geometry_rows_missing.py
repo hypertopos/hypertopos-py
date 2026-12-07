@@ -86,3 +86,76 @@ def test_sphere_validate_emits_json_when_overview_raises(tmp_path, monkeypatch):
     # warning, not an error, so the sphere is still structurally valid.
     assert payload["valid"] is True
     assert any("overview unavailable" in w.lower() for w in payload["warnings"])
+
+
+def test_sphere_validate_warns_on_calibration_status(tmp_path, monkeypatch):
+    """A pattern whose calibration has drifted or aged is a soft signal of
+    ``validate`` on every pattern, calibrated ones included."""
+    import hypertopos.cli.sphere_ops as sphere_ops
+
+    base = tmp_path / "gds_drift"
+    meta = base / "_gds_meta"
+    meta.mkdir(parents=True)
+    (base / "points" / "accounts").mkdir(parents=True)
+    (base / "geometry" / "account_pattern").mkdir(parents=True)
+    (meta / "sphere.json").write_text(
+        json.dumps(
+            {"sphere_id": "drift", "lines": {"accounts": {}}, "patterns": {"account_pattern": {}}}
+        ),
+        encoding="utf-8",
+    )
+
+    class _DriftNav:
+        def sphere_overview(self):
+            return [{"pattern_id": "account_pattern"}]
+
+        def calibration_state(self, pattern_id):
+            return {"status": "drift", "guarantee": "marginal", "scope": "global", "n_ref": 10}
+
+    monkeypatch.setattr(sphere_ops, "_open_navigator", lambda _p: _DriftNav())
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sphere_ops.run_sphere_validate(str(base), strict=False, as_json=True)
+
+    payload = json.loads(buf.getvalue())
+    assert "Pattern 'account_pattern': calibration status is 'drift'" in payload["warnings"]
+
+
+def test_sphere_validate_does_not_warn_on_untested_calibration(tmp_path, monkeypatch):
+    """An untested calibration (too few rows) is no drift: strict validate stays clean."""
+    import hypertopos.cli.sphere_ops as sphere_ops
+
+    base = tmp_path / "gds_untested"
+    meta = base / "_gds_meta"
+    meta.mkdir(parents=True)
+    (base / "points" / "accounts").mkdir(parents=True)
+    (base / "geometry" / "account_pattern").mkdir(parents=True)
+    (meta / "sphere.json").write_text(
+        json.dumps(
+            {"sphere_id": "drift", "lines": {"accounts": {}}, "patterns": {"account_pattern": {}}}
+        ),
+        encoding="utf-8",
+    )
+
+    class _DriftNav:
+        def sphere_overview(self):
+            return [{"pattern_id": "account_pattern"}]
+
+        def calibration_state(self, pattern_id):
+            return {
+                "status": "untested",
+                "reason": "too_few_rows",
+                "guarantee": "marginal",
+                "scope": "global",
+                "n_ref": 10,
+            }
+
+    monkeypatch.setattr(sphere_ops, "_open_navigator", lambda _p: _DriftNav())
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sphere_ops.run_sphere_validate(str(base), strict=False, as_json=True)
+
+    payload = json.loads(buf.getvalue())
+    assert not any("calibration status" in w for w in payload["warnings"])

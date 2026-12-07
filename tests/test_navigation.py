@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -1670,6 +1670,11 @@ def test_find_similar_dim_mask():
         @property
         def dim_labels(self):
             return ["_d_amount", "_d_count", "_d_score"]
+
+        def dim_index(self, name):
+            if name not in self.dim_labels:
+                raise ValueError(name)
+            return self.dim_labels.index(name)
 
     class _FakeSphere:
         lines = {}
@@ -3784,6 +3789,10 @@ class _MockStorageWithPatterns(_MockStorage):
     def read_geometry(self, pattern_id, version, **kw):
         if self._geometry_table is not None:
             return self._geometry_table
+        if self._temporal_table is not None:
+            # An anchor entity with temporal slices has a geometry row.
+            pks = sorted(set(self._temporal_table["primary_key"].to_pylist()))
+            return pa.table({"primary_key": pa.array(pks, type=pa.string())})
         return pa.table({})
 
     def read_temporal_centroids(self, pattern_id):
@@ -3802,8 +3811,18 @@ class _MockStorageWithPatterns(_MockStorage):
         timestamp_to=None,
         keys=None,
     ):
+        import pyarrow.compute as pc
+
         table = self.read_temporal_batch(pattern_id)
         if table.num_rows > 0:
+            ts = table["timestamp"]
+            if timestamp_from is not None:
+                bound = datetime.fromisoformat(timestamp_from).replace(tzinfo=UTC)
+                table = table.filter(pc.greater_equal(ts, pa.scalar(bound, ts.type)))
+                ts = table["timestamp"]
+            if timestamp_to is not None:
+                bound = datetime.fromisoformat(timestamp_to).replace(tzinfo=UTC)
+                table = table.filter(pc.less(ts, pa.scalar(bound, ts.type)))
             if keys is not None:
                 key_set = set(keys)
                 pk_list = table["primary_key"].to_pylist()
@@ -4037,14 +4056,15 @@ class TestPi9AttractDrift:
         assert abs(diffs["company_codes"] - 0.6) < 0.01
         assert abs(diffs["profit_centers"] - 0.2) < 0.01
 
-    def _two_dim_drift_nav(self, rows):
+    def _two_dim_drift_nav(self, rows, relations=None, data_end=None):
         from hypertopos.model.sphere import Pattern, RelationDef
 
         pattern = Pattern(
+            temporal_data_end=data_end,
             pattern_id="cust_pattern",
             entity_type="customer",
             pattern_type="anchor",
-            relations=[RelationDef("a", "in", True), RelationDef("b", "in", False)],
+            relations=relations or [RelationDef("a", "in", True), RelationDef("b", "in", False)],
             mu=np.array([0.8, 0.3], dtype=np.float32),
             sigma_diag=np.array([0.1, 0.1], dtype=np.float32),
             theta=np.array([0.3, 0.3], dtype=np.float32),
@@ -4099,71 +4119,218 @@ class TestPi9AttractDrift:
         assert z["num_inactive_slices"] == 1
         assert z["path_length"] == pytest.approx(z["displacement"])
 
-    def test_includes_displacement_current(self):
-        """displacement_current uses stored geometry delta, not slices[-1]."""
-        from hypertopos.model.sphere import Pattern, RelationDef
+    def test_opening_window_after_silent_windows_left_out(self):
+        # O first shows up in window 1 after a silent window 0: its opening
+        # window covers only part of a window and stays out of every metric.
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in range(1, 6)]
+        silent = [-8.0, -3.0]
+        rows = [
+            {"pk": "O", "idx": 0, "ts": t[0], "delta": silent},
+            {"pk": "O", "idx": 1, "ts": t[1], "delta": [5.0, 5.0]},
+            {"pk": "O", "idx": 2, "ts": t[2], "delta": [0.0, 0.0]},
+            {"pk": "O", "idx": 3, "ts": t[3], "delta": [1.0, 1.0]},
+            {"pk": "O", "idx": 4, "ts": t[4], "delta": [2.0, 2.0]},
+            # S has only two active windows: its opening window is kept.
+            {"pk": "S", "idx": 0, "ts": t[0], "delta": silent},
+            {"pk": "S", "idx": 1, "ts": t[1], "delta": [5.0, 5.0]},
+            {"pk": "S", "idx": 2, "ts": t[2], "delta": [0.0, 0.0]},
+        ]
+        out = self._two_dim_drift_nav(rows).π9_attract_drift("cust_pattern", top_n=10)
+        o, s = (next(r for r in out if r["primary_key"] == k) for k in ("O", "S"))
+        assert s["num_slices"] == 2
+        assert s["first_timestamp"].startswith("2024-02-01")
+        assert o["num_slices"] == 3
+        assert o["num_inactive_slices"] == 1
+        assert o["first_timestamp"].startswith("2024-03-01")
+        assert o["dimension_diffs"]["a"] == pytest.approx(2.0, abs=1e-3)
+        assert o["dimension_diffs"]["b"] == pytest.approx(2.0, abs=1e-3)
 
-        pattern = Pattern(
-            pattern_id="cust_pattern",
-            entity_type="customer",
-            pattern_type="anchor",
-            relations=[
-                RelationDef("company_codes", "in", True),
-                RelationDef("profit_centers", "in", False),
-            ],
-            mu=np.array([0.8, 0.3], dtype=np.float32),
-            sigma_diag=np.array([0.1, 0.1], dtype=np.float32),
-            theta=np.array([0.3, 0.3], dtype=np.float32),
-            population_size=1,
-            computed_at=datetime(2024, 1, 1, tzinfo=UTC),
-            version=1,
-            status="production",
+    def test_closing_window_past_data_end_left_out(self):
+        # Windows of 30 days; the data ends 10 days into window 4, so window 4
+        # covers only part of its span (right-censored) and stays out of drift.
+        t = [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(days=30 * i) for i in range(5)]
+        data_end = t[4] + timedelta(days=10)
+        silent = [-8.0, -3.0]
+        rows = [
+            # C is active in every window: window 4 is left out.
+            *(
+                {"pk": "C", "idx": i, "ts": t[i], "delta": [v, v]}
+                for i, v in enumerate([0.0, 1.0, 2.0, 3.0, 9.0])
+            ),
+            # E falls silent in window 4: its last active window is complete.
+            *(
+                {"pk": "E", "idx": i, "ts": t[i], "delta": [v, v]}
+                for i, v in enumerate([0.0, 1.0, 2.0, 3.0])
+            ),
+            {"pk": "E", "idx": 4, "ts": t[4], "delta": silent},
+            # T first shows up in window 2: the opening window is left out, and
+            # with two active windows left the closing one is kept.
+            {"pk": "T", "idx": 0, "ts": t[0], "delta": silent},
+            {"pk": "T", "idx": 1, "ts": t[1], "delta": silent},
+            *(
+                {"pk": "T", "idx": i, "ts": t[i], "delta": [v, v]}
+                for i, v in zip((2, 3, 4), (5.0, 1.0, 2.0), strict=True)
+            ),
+        ]
+        out = self._two_dim_drift_nav(rows, data_end=data_end).π9_attract_drift(
+            "cust_pattern", top_n=10
         )
+        c, e, tt = (next(r for r in out if r["primary_key"] == k) for k in ("C", "E", "T"))
+        assert c["num_slices"] == 4
+        assert c["last_timestamp"].startswith(t[3].date().isoformat())
+        assert c["dimension_diffs"]["a"] == pytest.approx(3.0, abs=1e-3)
+        assert e["num_slices"] == 4
+        assert e["last_timestamp"].startswith(t[3].date().isoformat())
+        assert tt["num_slices"] == 2
+        assert tt["first_timestamp"].startswith(t[3].date().isoformat())
+        assert tt["last_timestamp"].startswith(t[4].date().isoformat())
 
-        # geometry delta = [0.5, 0.3] — current state, different from last slice [0.6, 0.2]
-        geometry = pa.table(
-            {
-                "primary_key": ["CUST-001"],
-                "scale": [1],
-                "delta": [[0.5, 0.3]],
-                "delta_norm": [0.583],
-                "is_anomaly": [False],
-                "edges": pa.array([[]], type=pa.list_(_EDGE_STRUCT)),
-                "last_refresh_at": [datetime(2024, 1, 1, tzinfo=UTC)],
-                "updated_at": [datetime(2024, 1, 1, tzinfo=UTC)],
-            }
-        )
+    def test_closing_window_kept_without_recorded_data_end(self):
+        # A sphere without the recorded data end keeps every active window.
+        t = [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(days=30 * i) for i in range(5)]
+        rows = [
+            {"pk": "C", "idx": i, "ts": t[i], "delta": [v, v]}
+            for i, v in enumerate([0.0, 1.0, 2.0, 3.0, 9.0])
+        ]
+        [c] = self._two_dim_drift_nav(rows).π9_attract_drift("cust_pattern", top_n=10)
+        assert c["num_slices"] == 5
 
-        ts = datetime(2024, 1, 1, tzinfo=UTC)
-        t2 = datetime(2024, 6, 1, tzinfo=UTC)
+    def test_endpoints_average_a_third_of_active_windows(self):
+        # One extreme opening window must not decide displacement alone:
+        # 6 active windows -> endpoints are the mean of 2 windows each.
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in range(1, 7)]
+        a = [-8.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        rows = [{"pk": "E", "idx": i, "ts": t[i], "delta": [a[i], float(i)]} for i in range(6)]
+        [e] = self._two_dim_drift_nav(rows).π9_attract_drift("cust_pattern", top_n=10)
+        # early = mean(idx 0,1) = [-3.5, 0.5]; late = mean(idx 4,5) = [1.0, 4.5]
+        assert e["dimension_diffs"]["a"] == pytest.approx(4.5, abs=1e-3)
+        assert e["dimension_diffs"]["b"] == pytest.approx(4.0, abs=1e-3)
+        assert e["displacement"] == pytest.approx(float(np.hypot(4.5, 4.0)), abs=1e-3)
 
-        temporal = _make_temporal_table(
-            [
-                {"pk": "CUST-001", "idx": 0, "ts": ts, "delta": [0.0, 0.0]},
-                {"pk": "CUST-001", "idx": 1, "ts": t2, "delta": [0.6, 0.2]},
-            ],
-            mu=pattern.mu,
-            sigma_diag=pattern.sigma_diag,
-        )
-
-        storage = _MockStorageWithPatterns({"cust_pattern": pattern}, geometry, temporal)
-        nav = GDSNavigator(_MockEngine(), storage, _make_manifest(), Contract("m-001", []))
+    def test_untracked_dim_left_out_of_drift(self):
+        # dim b holds one value in every slice of every entity -> untracked.
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 2, 3)]
+        rows = [
+            {"pk": pk, "idx": i, "ts": t[i], "delta": [x, 5.0]}
+            for pk, xs in (("P", [0.0, 1.0, 2.0]), ("Q", [0.0, 0.5, 1.0]))
+            for i, x in enumerate(xs)
+        ]
+        nav = self._two_dim_drift_nav(rows)
+        assert nav.temporal_untracked_dims("cust_pattern") == ["b"]
         results = nav.π9_attract_drift("cust_pattern", top_n=10)
+        assert all(set(r["dimension_diffs"]) == {"a"} for r in results)
+        assert results[0]["delta_norm_first"] == pytest.approx(0.0, abs=1e-3)
 
-        assert len(results) == 1
-        r = results[0]
+    def test_single_slice_entities_do_not_make_dims_untracked(self):
+        # One slice per entity cannot show whether a dim varies over time.
+        t = datetime(2024, 1, 1, tzinfo=UTC)
+        rows = [
+            {"pk": pk, "idx": 0, "ts": t, "delta": d}
+            for pk, d in (("P", [0.0, 5.0]), ("Q", [1.0, 2.0]))
+        ]
+        assert self._two_dim_drift_nav(rows).temporal_untracked_dims("cust_pattern") == []
 
-        # displacement (trajectory): ||slices[-1] - slices[0]|| = ||[0.6,0.2]|| ≈ 0.6325
-        assert abs(r["displacement"] - 0.6325) < 0.001
+    def test_rank_by_untracked_dimension_is_refused(self):
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 2, 3)]
+        rows = [{"pk": "P", "idx": i, "ts": t[i], "delta": [float(i), 5.0]} for i in range(3)]
+        with pytest.raises(GDSNavigationError, match="not tracked over time"):
+            self._two_dim_drift_nav(rows).π9_attract_drift(
+                "cust_pattern", top_n=10, rank_by_dimension="b"
+            )
 
-        # displacement_current: ||geometry_delta - slices[0]|| = ||[0.5,0.3]|| ≈ 0.5831
-        assert "displacement_current" in r
-        assert abs(r["displacement_current"] - 0.5831) < 0.001
+    def test_rank_by_line_id_when_relation_has_display_name(self):
+        # dim_labels uses display_name; the request may name the line id.
+        from hypertopos.model.sphere import RelationDef
 
-        # dimension_diffs_current: [0.5-0.0, 0.3-0.0] = [0.5, 0.3]
-        assert "dimension_diffs_current" in r
-        assert abs(r["dimension_diffs_current"]["company_codes"] - 0.5) < 0.001
-        assert abs(r["dimension_diffs_current"]["profit_centers"] - 0.3) < 0.001
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 2, 3)]
+        rows = [
+            {"pk": pk, "idx": i, "ts": t[i], "delta": [x * i, y * i]}
+            for pk, x, y in (("BIG_A", 3.0, 0.1), ("BIG_B", 0.1, 3.0))
+            for i in range(3)
+        ]
+        nav = self._two_dim_drift_nav(
+            rows,
+            relations=[
+                RelationDef("a", "in", True, display_name="Alpha"),
+                RelationDef("b", "in", False, display_name="Beta"),
+            ],
+        )
+        by_line = nav.π9_attract_drift("cust_pattern", top_n=10, rank_by_dimension="a")
+        by_label = nav.π9_attract_drift("cust_pattern", top_n=10, rank_by_dimension="Alpha")
+        assert [r["primary_key"] for r in by_line] == ["BIG_A", "BIG_B"]
+        assert [r["primary_key"] for r in by_label] == ["BIG_A", "BIG_B"]
+        assert set(by_line[0]["dimension_diffs"]) == {"Alpha", "Beta"}
+
+    def test_cross_scale_current_fields_are_gone(self):
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 2, 3)]
+        rows = [{"pk": "P", "idx": i, "ts": t[i], "delta": [0.5 * i, 0.5 * i]} for i in range(3)]
+        [p] = self._two_dim_drift_nav(rows).π9_attract_drift("cust_pattern", top_n=10)
+        for gone in ("displacement_current", "dimension_diffs_current", "prop_column_changes"):
+            assert gone not in p
+        assert p["saturated_dims"] == []
+
+    def test_saturated_dim_is_flagged(self):
+        # mu=0.8, sigma=0.1: delta 2.0 on dim a is shape 1.0 (the scale ceiling).
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 2, 3)]
+        rows = [{"pk": "P", "idx": i, "ts": t[i], "delta": [float(i), 0.5 * i]} for i in range(3)]
+        [p] = self._two_dim_drift_nav(rows).π9_attract_drift("cust_pattern", top_n=10)
+        assert p["saturated_dims"] == ["a"]
+
+    def test_reputation_only_on_uncalibrated_patterns(self):
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 2, 3)]
+        rows = [{"pk": "P", "idx": i, "ts": t[i], "delta": [0.5 * i, 0.5 * i]} for i in range(3)]
+        nav = self._two_dim_drift_nav(rows)
+        [plain] = nav.π9_attract_drift("cust_pattern", top_n=10)
+        assert "reputation" in plain
+        assert "anomaly_tenure" in plain
+        nav._storage._patterns["cust_pattern"].score_dims = ("a", "b")
+        [calibrated] = nav.π9_attract_drift("cust_pattern", top_n=10)
+        assert "reputation" not in calibrated
+        assert "anomaly_tenure" not in calibrated
+
+    def _untracked_b_nav(self, monkeypatch=None):
+        # dim b is constant in every slice of every entity -> untracked.
+        t = [datetime(2024, m, 1, tzinfo=UTC) for m in range(1, 9)]
+        a = [0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 3.0]
+        rows = [
+            {"pk": pk, "idx": i, "ts": t[i], "delta": [a[i] + off, 1.0]}
+            for pk, off in (("P", 0.0), ("Q", 0.1))
+            for i in range(8)
+        ]
+        nav = self._two_dim_drift_nav(rows)
+        if monkeypatch is not None:
+            centroids = [
+                {
+                    "window_start": t[i],
+                    "window_end": t[i + 1] if i < 7 else datetime(2024, 9, 1, tzinfo=UTC),
+                    # b's cached mean wobbles, as in real caches
+                    "centroid": [a[i], 1.0 + 0.001 * i],
+                    "entity_count": 2,
+                    "anomaly_rate": 0.0,
+                }
+                for i in range(8)
+            ]
+            monkeypatch.setattr(nav._storage, "read_temporal_centroids", lambda _pid: centroids)
+        return nav
+
+    @pytest.mark.parametrize("cached", [True, False])
+    def test_population_compare_leaves_out_untracked_dims(self, monkeypatch, cached):
+        nav = self._untracked_b_nav(monkeypatch if cached else None)
+        out = nav.π11_attract_population_compare(
+            "cust_pattern", "2024-01-01", "2024-03-01", "2024-06-01", "2024-08-01"
+        )
+        assert [d["dimension"] for d in out["top_changed_dimensions"]] == ["a"]
+        assert out["untracked_dims"] == ["b"]
+        assert out["centroid_shift"] == pytest.approx(3.0, abs=0.06)
+
+    @pytest.mark.parametrize("cached", [True, False])
+    def test_regime_change_leaves_out_untracked_dims(self, monkeypatch, cached):
+        nav = self._untracked_b_nav(monkeypatch if cached else None)
+        changes = nav.π12_attract_regime_change("cust_pattern")
+        real = [c for c in changes if "warning" not in c]
+        assert real, changes
+        for c in real:
+            assert [d["dimension"] for d in c["top_changed_dimensions"]] == ["a"]
 
     def test_skips_entities_with_fewer_than_2_slices(self):
         from hypertopos.model.sphere import Pattern, RelationDef
@@ -4327,6 +4494,7 @@ class TestPi9AttractDrift:
                 keys=keys,
             )
 
+        nav.temporal_untracked_dims("cust_pattern")  # warm the probe cache
         with patch.object(storage, "read_temporal_batched", side_effect=capturing_batched):
             nav.π9_attract_drift("cust_pattern", sample_size=2)
 
@@ -4393,6 +4561,7 @@ class TestPi9AttractDrift:
             captured["keys_arg"] = keys
             yield from storage.read_temporal_batch(pattern_id).to_batches()
 
+        nav.temporal_untracked_dims("cust_pattern")  # warm the probe cache
         with patch.object(storage, "read_temporal_batched", side_effect=capturing_batched):
             nav.π9_attract_drift("cust_pattern")  # no sample_size
 
@@ -4468,7 +4637,7 @@ class TestPi9AttractDrift:
         assert by_key["TWO-001"]["tac"] is None  # n < 3 → None
 
     def test_dimension_diffs_excludes_prop_columns(self):
-        """dimension_diffs_current must only use relation line_ids, not prop columns."""
+        """dimension_diffs must only use relation line_ids, not prop columns."""
         from hypertopos.model.sphere import Pattern, RelationDef
 
         pattern = Pattern(
@@ -4521,142 +4690,9 @@ class TestPi9AttractDrift:
         assert len(results) == 1
         r = results[0]
 
-        # dimension_diffs_current must only contain structural relation dims
-        assert set(r["dimension_diffs_current"].keys()) == {"company_codes", "profit_centers"}
-        assert "fashion_news_frequency" not in r["dimension_diffs_current"]
-
         # dimension_diffs must only contain structural relation dims
         assert set(r["dimension_diffs"].keys()) == {"company_codes", "profit_centers"}
         assert "fashion_news_frequency" not in r["dimension_diffs"]
-
-    def test_prop_column_changes_field_present(self):
-        """prop_column_changes must appear in results with boolean values per prop_column."""
-        from hypertopos.model.sphere import Pattern, RelationDef
-
-        pattern = Pattern(
-            pattern_id="cust_pattern",
-            entity_type="customer",
-            pattern_type="anchor",
-            relations=[RelationDef("company_codes", "in", True)],
-            prop_columns=["fashion_news_frequency"],
-            mu=np.array([0.8, 50.0], dtype=np.float32),
-            sigma_diag=np.array([0.1, 1.0], dtype=np.float32),
-            theta=np.array([0.3, 100.0], dtype=np.float32),
-            population_size=2,
-            computed_at=datetime(2024, 1, 1, tzinfo=UTC),
-            version=1,
-            status="production",
-        )
-
-        # CUST-001: prop changed (diff_current > 50 in standardised space)
-        # CUST-002: prop unchanged (diff_current ≈ 0)
-        geometry = pa.table(
-            {
-                "primary_key": ["CUST-001", "CUST-002"],
-                "scale": [1, 1],
-                "delta": [[0.5, 99.0], [0.5, 0.0]],
-                "delta_norm": [0.583, 0.583],
-                "is_anomaly": [False, False],
-                "edges": pa.array([[], []], type=pa.list_(_EDGE_STRUCT)),
-                "last_refresh_at": [datetime(2024, 1, 1, tzinfo=UTC)] * 2,
-                "updated_at": [datetime(2024, 1, 1, tzinfo=UTC)] * 2,
-            }
-        )
-
-        ts = datetime(2024, 1, 1, tzinfo=UTC)
-        t2 = datetime(2024, 6, 1, tzinfo=UTC)
-
-        temporal = _make_temporal_table(
-            [
-                {"pk": "CUST-001", "idx": 0, "ts": ts, "delta": [0.0, 0.0]},
-                {"pk": "CUST-001", "idx": 1, "ts": t2, "delta": [0.6, 0.0]},
-                {"pk": "CUST-002", "idx": 0, "ts": ts, "delta": [0.0, 0.0]},
-                {"pk": "CUST-002", "idx": 1, "ts": t2, "delta": [0.6, 0.0]},
-            ],
-            mu=pattern.mu,
-            sigma_diag=pattern.sigma_diag,
-        )
-
-        storage = _MockStorageWithPatterns({"cust_pattern": pattern}, geometry, temporal)
-        nav = GDSNavigator(_MockEngine(), storage, _make_manifest(), Contract("m-001", []))
-        results = nav.π9_attract_drift("cust_pattern", top_n=10)
-
-        assert len(results) == 2
-        by_key = {r["primary_key"]: r for r in results}
-
-        # Both results must have prop_column_changes
-        assert "prop_column_changes" in by_key["CUST-001"]
-        assert "prop_column_changes" in by_key["CUST-002"]
-
-        # CUST-001: geometry delta prop dim = 99.0, delta_first prop = 0.0
-        # diff_current prop dim = 99.0 - 0.0 = 99.0 > 0.5 → True
-        assert by_key["CUST-001"]["prop_column_changes"]["fashion_news_frequency"] is True
-
-        # CUST-002: geometry delta prop dim = 0.0, delta_first prop = 0.0
-        # diff_current prop dim = 0.0 - 0.0 = 0.0 ≤ 0.5 → False
-        assert by_key["CUST-002"]["prop_column_changes"]["fashion_news_frequency"] is False
-
-        # Values must be booleans
-        assert isinstance(by_key["CUST-001"]["prop_column_changes"]["fashion_news_frequency"], bool)
-
-    def test_prop_column_changes_moderate_delta_detected(self):
-        """With SIGMA_EPS_PROP=0.2, prop_column diff ~ 4 must be detected as change (> 0.5)."""
-        from hypertopos.model.sphere import Pattern, RelationDef
-
-        pattern = Pattern(
-            pattern_id="cust_pattern",
-            entity_type="customer",
-            pattern_type="anchor",
-            relations=[RelationDef("company_codes", "in", True)],
-            prop_columns=["fashion_news_frequency"],
-            mu=np.array([0.8, 0.95], dtype=np.float32),
-            sigma_diag=np.array([0.1, 0.2], dtype=np.float32),
-            theta=np.array([0.3, 0.5], dtype=np.float32),
-            population_size=2,
-            computed_at=datetime(2024, 1, 1, tzinfo=UTC),
-            version=1,
-            status="production",
-        )
-
-        # CUST-001: prop dim delta = -4.75 (entity without prop: (0-0.95)/0.2 = -4.75)
-        # CUST-002: prop dim delta = 0.25 (entity with prop: (1-0.95)/0.2 = 0.25)
-        geometry = pa.table(
-            {
-                "primary_key": ["CUST-001", "CUST-002"],
-                "scale": [1, 1],
-                "delta": [[0.5, -4.75], [0.5, 0.25]],
-                "delta_norm": [4.78, 0.56],
-                "is_anomaly": [False, False],
-                "edges": pa.array([[], []], type=pa.list_(_EDGE_STRUCT)),
-                "last_refresh_at": [datetime(2024, 1, 1, tzinfo=UTC)] * 2,
-                "updated_at": [datetime(2024, 1, 1, tzinfo=UTC)] * 2,
-            }
-        )
-
-        ts = datetime(2024, 1, 1, tzinfo=UTC)
-        t2 = datetime(2024, 6, 1, tzinfo=UTC)
-
-        temporal = _make_temporal_table(
-            [
-                {"pk": "CUST-001", "idx": 0, "ts": ts, "delta": [0.0, 0.25]},
-                {"pk": "CUST-001", "idx": 1, "ts": t2, "delta": [0.6, 0.25]},
-                {"pk": "CUST-002", "idx": 0, "ts": ts, "delta": [0.0, 0.25]},
-                {"pk": "CUST-002", "idx": 1, "ts": t2, "delta": [0.6, 0.25]},
-            ],
-            mu=pattern.mu,
-            sigma_diag=pattern.sigma_diag,
-        )
-
-        storage = _MockStorageWithPatterns({"cust_pattern": pattern}, geometry, temporal)
-        nav = GDSNavigator(_MockEngine(), storage, _make_manifest(), Contract("m-001", []))
-        results = nav.π9_attract_drift("cust_pattern", top_n=10)
-
-        by_key = {r["primary_key"]: r for r in results}
-
-        # CUST-001: diff_current prop = -4.75 - 0.25 = -5.0, abs = 5.0 > 0.5 → True
-        assert by_key["CUST-001"]["prop_column_changes"]["fashion_news_frequency"] is True
-        # CUST-002: diff_current prop = 0.25 - 0.25 = 0.0, abs = 0.0 ≤ 0.5 → False
-        assert by_key["CUST-002"]["prop_column_changes"]["fashion_news_frequency"] is False
 
     def test_drift_rank_by_dimension(self):
         """rank_by_dimension changes which entity is ranked first."""
@@ -5628,8 +5664,8 @@ def _make_mixed_pattern():
     )
 
 
-def test_anomaly_summary_label_names_top_dims_by_sign():
-    """anomaly_summary labels clusters like find_anomalies: top dims, elevated vs missing."""
+def test_anomaly_summary_label_names_driving_dim_by_sign():
+    """anomaly_summary labels clusters like find_anomalies: signed top driving dim."""
     from unittest.mock import MagicMock
 
     from hypertopos.engine.geometry import GDSEngine
@@ -5658,11 +5694,12 @@ def test_anomaly_summary_label_names_top_dims_by_sign():
 
     summary = nav.anomaly_summary("p")
 
-    assert summary["clusters"][0]["label"] == "elevated: a, c, d; missing: b"
+    assert summary["clusters"][0]["label"] == "elevated: a"
+    assert summary["clusters"][0]["driver_mean"] == 5.0
 
 
 def test_anomaly_summary_groups_clusters_by_label():
-    """Two anomalies with different deltas but the same label are one cluster;
+    """Two anomalies with different deltas but the same driving dim are one cluster;
     grouping by the rounded delta made nearly every entity its own cluster."""
     from unittest.mock import MagicMock
 
@@ -5695,49 +5732,26 @@ def test_anomaly_summary_groups_clusters_by_label():
 
     assert summary["total_clusters"] == 1
     assert summary["clusters"][0]["count"] == 2
-    assert summary["clusters"][0]["label"] == "elevated: a, c, d; missing: b"
+    assert summary["clusters"][0]["label"] == "elevated: a"
+    assert "delta" not in summary["clusters"][0]
 
 
-def test_classify_anomalies_names_event_dims_and_props_by_layout():
-    """Cluster labels follow the storage layout: relations, event dims, then props."""
-    from hypertopos.engine.geometry import GDSEngine
-    from hypertopos.model.objects import Polygon
-
-    pattern = _make_mixed_pattern()
-    poly = Polygon(
-        primary_key="CUST-001",
-        pattern_id="p",
-        pattern_ver=1,
-        pattern_type="anchor",
-        scale=1,
-        delta=np.array([0.0, 0.0, 0.0, 0.0, 4.0, -3.0], dtype=np.float32),
-        delta_norm=5.0,
-        is_anomaly=True,
-        edges=[],
-        last_refresh_at=datetime(2024, 1, 1, tzinfo=UTC),
-        updated_at=datetime(2024, 1, 1, tzinfo=UTC),
-    )
-
-    [cluster] = GDSEngine(storage=None, cache=None).classify_anomalies([poly], pattern)
-
-    assert cluster["label"] == "elevated: amount; missing: prop:country"
-
-
-def test_classify_anomalies_groups_polygons_by_label():
-    """Polygons with different deltas but the same label form one cluster."""
+def test_classify_anomalies_groups_by_driving_dimension():
+    """Different shapes with the same top driver form one cluster; labels follow
+    the storage layout (relations, event dims, then props)."""
     from hypertopos.engine.geometry import GDSEngine
     from hypertopos.model.objects import Polygon
 
     pattern = _make_mixed_pattern()
 
-    def _poly(pk: str, amount: float, country: float) -> Polygon:
+    def _poly(pk: str, delta: list[float]) -> Polygon:
         return Polygon(
             primary_key=pk,
             pattern_id="p",
             pattern_ver=1,
             pattern_type="anchor",
             scale=1,
-            delta=np.array([0.0, 0.0, 0.0, 0.0, amount, country], dtype=np.float32),
+            delta=np.array(delta, dtype=np.float32),
             delta_norm=5.0,
             is_anomaly=True,
             edges=[],
@@ -5746,15 +5760,121 @@ def test_classify_anomalies_groups_polygons_by_label():
         )
 
     clusters = GDSEngine(storage=None, cache=None).classify_anomalies(
-        [_poly("CUST-001", 4.0, -3.0), _poly("CUST-002", 6.0, -2.0)], pattern
+        [
+            _poly("C1", [0.0, 0.0, 0.0, 0.0, 4.0, -3.0]),
+            _poly("C2", [1.0, -2.0, 0.5, 0.0, 6.0, 0.0]),
+            _poly("C3", [0.0, 0.0, 0.0, 0.0, 1.0, -5.0]),
+        ],
+        pattern,
+    )
+    assert [(c["label"], c["count"]) for c in clusters] == [
+        ("elevated: amount", 2),
+        ("missing: prop:country", 1),
+    ]
+    assert clusters[0]["driver_mean"] == 5.0
+    assert clusters[0]["examples"] == ["C1", "C2"]
+    assert "delta" not in clusters[0]
+
+
+def test_anomaly_summary_drivers_cover_all_clusters_not_only_shown():
+    """top_driving_dimensions summarises every anomaly, not only the shown clusters."""
+    from hypertopos.engine.geometry import GDSEngine
+    from hypertopos.model.sphere import Pattern, RelationDef
+    from hypertopos.storage.cache import GDSCache
+
+    names = ["d0", "d1", "d2"]
+    # 4 anomalies driven by d0 (small), 3 by d1, 3 by d2 (large) -> with
+    # max_clusters=1 only the d0 cluster is shown, but d2 holds most of the mass.
+    deltas = [[2.0, 0.0, 0.0]] * 4 + [[0.0, 5.0, 0.0]] * 3 + [[0.0, 0.0, 9.0]] * 3
+    n = len(deltas)
+    pattern = Pattern(
+        pattern_id="p1",
+        entity_type="items",
+        pattern_type="anchor",
+        relations=[RelationDef(line_id=x, direction="in", required=True) for x in names],
+        mu=np.zeros(3, dtype=np.float32),
+        sigma_diag=np.ones(3, dtype=np.float32),
+        theta=np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        population_size=n,
+        computed_at=datetime(2024, 1, 1, tzinfo=UTC),
+        version=1,
+        status="production",
+    )
+    dt = datetime(2024, 1, 1, tzinfo=UTC)
+    geo = pa.table(
+        {
+            "primary_key": [f"I-{i:03d}" for i in range(n)],
+            "scale": [1] * n,
+            "delta": deltas,
+            "delta_norm": [float(np.linalg.norm(d)) for d in deltas],
+            "is_anomaly": [True] * n,
+            "score_rank_pct": pa.array([90.0] * n, type=pa.float64()),
+            "edges": pa.array([[]] * n, type=pa.list_(_EDGE_STRUCT)),
+            "last_refresh_at": [dt] * n,
+            "updated_at": [dt] * n,
+        }
+    )
+    storage = _MockStorageWithPatterns({"p1": pattern}, geometry_table=geo)
+    nav = GDSNavigator(
+        engine=GDSEngine(storage=storage, cache=GDSCache()),
+        storage=storage,
+        manifest=Manifest(
+            manifest_id="m",
+            agent_id="a",
+            snapshot_time=dt,
+            status="active",
+            line_versions={"items": 1},
+            pattern_versions={"p1": 1},
+        ),
+        contract=Contract("m", ["p1"]),
+    )
+    summary = nav.anomaly_summary("p1", max_clusters=1)
+    assert summary["total_clusters"] == 3
+    assert [c["label"] for c in summary["clusters"]] == ["elevated: d0"]
+    # d2: 3*81 = 243 of 16+75+243 = 334 -> 72.8%
+    assert summary["top_driving_dimensions"][0] == {"dim": "d2", "pct_of_total": 72.8}
+
+
+def test_anomaly_summary_clusters_by_score_dims_on_calibrated_pattern():
+    """On a calibrated pattern the score coordinates that decided the verdict drive
+    the clusters and the driving-dimension shares, not the raw delta."""
+    from unittest.mock import MagicMock
+
+    from hypertopos.engine.geometry import GDSEngine
+    from hypertopos.storage.cache import GDSCache
+
+    pattern = _make_mixed_pattern()
+    pattern.score_dims = ("s_amount", "s_count")
+    table = pa.table(
+        {
+            "primary_key": ["CUST-001", "CUST-002"],
+            # raw delta driven by relation a; score coordinates by s_count
+            "delta": [[9.0, 0.0, 0.0, 0.0, 1.0, 0.0], [8.0, 0.0, 0.0, 0.0, 1.0, 0.0]],
+            "delta_norm": [9.1, 8.1],
+            "is_anomaly": [True, True],
+            "score_delta": [[0.5, 4.0], [0.2, 3.0]],
+        }
+    )
+    sphere = MagicMock()
+    sphere.patterns = {"p": pattern}
+    storage = MagicMock()
+    storage.read_geometry_stats.return_value = None
+    storage.read_geometry.return_value = table
+    storage.read_sphere.return_value = sphere
+    manifest = MagicMock()
+    manifest.pattern_version.return_value = 1
+    nav = GDSNavigator(
+        engine=GDSEngine(storage=None, cache=GDSCache()),
+        storage=storage,
+        manifest=manifest,
+        contract=MagicMock(),
     )
 
-    assert len(clusters) == 1
-    [cluster] = clusters
-    assert cluster["label"] == "elevated: amount; missing: prop:country"
-    assert cluster["count"] == 2
-    assert cluster["examples"] == ["CUST-001", "CUST-002"]
-    assert cluster["delta"] == [0.0, 0.0, 0.0, 0.0, 5.0, -2.5]
+    summary = nav.anomaly_summary("p")
+
+    assert [(c["label"], c["count"]) for c in summary["clusters"]] == [("elevated: s_count", 2)]
+    assert summary["clusters"][0]["driver_mean"] == 3.5
+    assert [d["dim"] for d in summary["top_driving_dimensions"]] == ["s_count"]
 
 
 def test_anomaly_summary_cache_miss_boundary_included():
@@ -6722,6 +6842,9 @@ class _MockStorageDeadDim(_MockStorage):
     def read_geometry(self, pattern_id, version, **kw):
         return pa.table({"delta": self._deltas})
 
+    def count_geometry_rows(self, pattern_id, filter=None):
+        return len(self._deltas)
+
     def read_sphere(self):
         from hypertopos.model.sphere import Pattern, RelationDef
 
@@ -6762,19 +6885,6 @@ def _make_dead_dim_nav(deltas):
         ),
         contract=Contract("m", ["p1"]),
     )
-
-
-def test_dead_dim_indices_basic():
-    """Dimensions with zero variance are flagged as dead."""
-    # dim0 varies, dim1 is constant (0.0), dim2 is constant (1.0)
-    deltas = [[float(i), 0.0, 1.0] for i in range(20)]
-    nav = _make_dead_dim_nav(deltas)
-    dead = nav.dead_dim_indices("p1")
-    # dim1 and dim2 have zero variance
-    assert 1 in dead
-    assert 2 in dead
-    # dim0 has variance > 0.01
-    assert 0 not in dead
 
 
 def test_dead_dim_indices_cached():
@@ -6850,10 +6960,9 @@ def test_anomaly_summary_top_driving_dimensions():
     assert "top_driving_dimensions" in summary
     top = summary["top_driving_dimensions"]
     assert len(top) >= 1
-    # dim_a (index 0, delta=3.0) contributes 90% vs dim_b (delta=1.0) at 10%
-    assert top[0]["dim"] == 0
-    assert top[0]["label"] == "dim_a"
-    assert top[0]["mean_contribution_pct"] == 90.0
+    # dim_a (delta=3.0) contributes 90% vs dim_b (delta=1.0) at 10%
+    assert top[0]["dim"] == "dim_a"
+    assert top[0]["pct_of_total"] == 90.0
 
 
 def test_anomaly_summary_count_matches_find_anomalies():
@@ -7039,8 +7148,8 @@ def test_sphere_overview_inactive_ratio():
     assert entry["inactive_ratio"] >= 0.2
 
 
-def test_sphere_overview_anomaly_rate_source():
-    """sphere_overview includes anomaly_rate_source field."""
+def test_sphere_overview_theta_pattern_reports_theta():
+    """A θ pattern's overview carries theta_norm and calibration_health."""
     norms = [float(i) * 0.1 for i in range(100)]
     storage = _MockStorageOverview(norms, pattern_type="anchor")
     nav = GDSNavigator(
@@ -7058,8 +7167,9 @@ def test_sphere_overview_anomaly_rate_source():
     )
     result = nav.sphere_overview("p1")
     assert len(result) == 1
-    assert "anomaly_rate_source" in result[0]
-    assert result[0]["anomaly_rate_source"] == "delta_norm_scan"
+    assert "anomaly_rate_source" not in result[0]
+    assert "theta_norm" in result[0]
+    assert "calibration_health" in result[0]
 
 
 def test_check_alerts_high_anomaly_rate(fixture_sphere_path, tmp_path):
@@ -7531,6 +7641,8 @@ def test_solid_reputation_propagates_unexpected_runtime_error():
     pattern = MagicMock()
     pattern.pattern_type = "anchor"
     pattern.theta = np.array([1.0], dtype=np.float32)
+    pattern.score_dims = ()
+    pattern.group_stats = None  # one population θ
     sphere = MagicMock()
     sphere.patterns = {"p1": pattern}
     storage = MagicMock()
@@ -8171,6 +8283,7 @@ class _MockStorageSibling(_MockStorage):
             version=1,
             status="production",
             entity_line_id="line_a",
+            score_dims=["txns"],
         )
         pat_b = Pattern(
             pattern_id="pat_b",
@@ -8185,6 +8298,7 @@ class _MockStorageSibling(_MockStorage):
             version=1,
             status="production",
             entity_line_id="line_b",
+            score_dims=["txns"],
         )
 
         line_a = Line(
@@ -8346,6 +8460,27 @@ class TestSiblingPatternDiscovery:
         assert result["combined_p"] is not None
         assert "pat_a" in result["per_pattern"]
         assert "pat_b" in result["per_pattern"]
+
+    def test_composite_risk_leaves_theta_patterns_out_with_a_reason(self):
+        """A pattern flagged by θ has no p-value to combine: listed, excluded, named."""
+
+        class _Theta(_MockStorageSibling):
+            def read_sphere(self):
+                sphere = super().read_sphere()
+                for pattern in sphere.patterns.values():
+                    pattern.score_dims = None
+                return sphere
+
+        nav = GDSNavigator(
+            engine=_MockEngine(),
+            storage=_Theta(),
+            manifest=_make_sibling_manifest(),
+            contract=Contract("m-sib", []),
+        )
+        result = nav.composite_risk("ACC-001", line_id="line_a")
+        assert result["combined_p"] is None
+        assert {p["excluded"] for p in result["per_pattern"].values()} == {"flagged_by_theta"}
+        assert all("conformal_p" not in p for p in result["per_pattern"].values())
 
     def test_composite_risk_batch(self):
         """Batch returns per-key results with summary counts."""
@@ -8536,7 +8671,7 @@ class TestCombineAnomalyPvalues:
             assert "rank" in entry
             assert isinstance(entry["p_per_detector"], dict)
             # delta_norm always present (primary detector)
-            assert "delta_norm" in entry["p_per_detector"]
+            assert "pattern_score" in entry["p_per_detector"]
             # All ps in (0, 1]
             for p in entry["p_per_detector"].values():
                 assert 0.0 < p <= 1.0
@@ -8577,11 +8712,11 @@ class TestCombineAnomalyPvalues:
         )
         result = nav.combine_anomaly_pvalues(
             "acc_pat",
-            detectors=("delta_norm",),
+            detectors=("pattern_score",),
             top_n=5,
         )
         for entry in result:
-            assert set(entry["p_per_detector"].keys()) == {"delta_norm"}
+            assert set(entry["p_per_detector"].keys()) == {"pattern_score"}
 
     def test_explicit_weights(self):
         nav = GDSNavigator(
@@ -8590,17 +8725,17 @@ class TestCombineAnomalyPvalues:
             manifest=_make_multi_detector_manifest(),
             contract=Contract("m-multi", []),
         )
-        # Weighting heavily toward delta_norm
+        # Weighting heavily toward pattern_score
         result = nav.combine_anomaly_pvalues(
             "acc_pat",
-            detectors=("delta_norm",),
-            weights={"delta_norm": 1.0},
+            detectors=("pattern_score",),
+            weights={"pattern_score": 1.0},
             top_n=5,
         )
-        # Same detector + uniform single → HMP equals delta_norm p
+        # Same detector + uniform single → HMP equals pattern_score p
         for entry in result:
             assert entry["hmp"] == pytest.approx(
-                entry["p_per_detector"]["delta_norm"],
+                entry["p_per_detector"]["pattern_score"],
                 rel=1e-9,
             )
 
@@ -9070,7 +9205,8 @@ class TestClassifyDetectorConsensus:
             normal_threshold=0.5,
         )
         for entry in result:
-            for det in entry["anomalous_detectors"]:
+            # The pattern's own detector votes its stored flag, not the p cut.
+            for det in set(entry["anomalous_detectors"]) - {"pattern_score"}:
                 assert entry["p_per_detector"][det] < 0.01, (
                     f"Detector {det} marked anomalous but p={entry['p_per_detector'][det]} >= 0.01"
                 )
@@ -9163,6 +9299,7 @@ class TestClassifyDetectorConsensus:
             assert all(
                 p < 0.0001 or p > 0.9999 or det in entry["borderline_detectors"]
                 for det, p in entry["p_per_detector"].items()
+                if det != "pattern_score"
             )
         # Narrow band: detectors with p in (0.5, 0.51) are borderline; others vote
         result_narrow = nav.classify_detector_consensus(
@@ -9172,7 +9309,7 @@ class TestClassifyDetectorConsensus:
             normal_threshold=0.51,
         )
         for entry in result_narrow:
-            for det in entry["anomalous_detectors"]:
+            for det in set(entry["anomalous_detectors"]) - {"pattern_score"}:
                 assert entry["p_per_detector"][det] < 0.5
             for det in entry["normal_detectors"]:
                 assert entry["p_per_detector"][det] > 0.51

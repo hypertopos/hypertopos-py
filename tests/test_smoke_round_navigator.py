@@ -99,7 +99,7 @@ class TestRelationDimLabels:
         assert relation_dim_labels(rels) == [
             "sender",
             "receiver",
-            "_d_amount_sum",
+            "amount_sum",
             "bought products",
             "currencies",
         ]
@@ -339,34 +339,148 @@ class TestCounterpartiesSelfTransfers:
         assert out["summary"]["self_transfers"] == 1
 
 
+def _forecast_nav(pattern, solid):
+    """A navigator whose storage holds ``solid``'s slices as the entity's raw history."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+    import pyarrow as pa
+
+    from hypertopos.engine.geometry import shapes_from_deltas
+
+    deltas = np.stack([np.asarray(sl.delta_snapshot, dtype=np.float64) for sl in solid.slices])
+    # Raw snapshots are exact; undo the float noise of the delta round trip.
+    shapes = np.round(shapes_from_deltas(deltas, pattern), 6)
+    history = pa.table(
+        {
+            "timestamp": [sl.timestamp for sl in solid.slices],
+            "shape_snapshot": [list(map(float, row)) for row in shapes],
+        }
+    )
+    storage = MagicMock()
+    storage.read_sphere.return_value = SimpleNamespace(patterns={"p": pattern})
+    storage.read_temporal.return_value = history
+    nav = GDSNavigator.__new__(GDSNavigator)
+    nav._storage = storage
+    nav._manifest = MagicMock()
+    nav._temporal_data_end = lambda _pid: None
+    return nav
+
+
+def _forecast_solid(deltas, is_anomaly, delta_norm):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    slices = [
+        SimpleNamespace(
+            slice_index=i,
+            delta_snapshot=np.array(d, dtype=np.float32),
+            timestamp=datetime(2024, 1, 1 + i, tzinfo=UTC),
+        )
+        for i, d in enumerate(deltas)
+    ]
+    return SimpleNamespace(
+        primary_key="E",
+        pattern_id="p",
+        slices=slices,
+        base_polygon=SimpleNamespace(is_anomaly=is_anomaly, delta_norm=delta_norm),
+    )
+
+
+def _forecast_pattern(theta, theta_norm, score_dims, mu, sigma, data_end=None):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    return SimpleNamespace(
+        temporal_data_end=data_end,
+        theta=np.array(theta),
+        theta_norm=theta_norm,
+        score_dims=score_dims,
+        mu=np.array(mu, dtype=np.float32),
+        sigma_diag=np.array(sigma, dtype=np.float32),
+        dimension_weights=None,
+    )
+
+
 class TestSolidForecastSubspace:
     def test_sliced_dims_are_compared_with_their_own_threshold(self) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock
-
         import numpy as np
 
         # Slices carry 2 dims; the pattern has 3 (the third is edge-derived).
-        slices = [
-            SimpleNamespace(delta_snapshot=np.array([v, v]), timestamp=None)
-            for v in (1.0, 1.5, 2.0, 2.5)
-        ]
-        engine = MagicMock()
-        engine.build_solid.return_value = SimpleNamespace(slices=slices)
-        pattern = SimpleNamespace(theta=np.array([1.0, 1.0, 10.0]), theta_norm=10.1)
-        storage = MagicMock()
-        storage.read_sphere.return_value = SimpleNamespace(patterns={"p": pattern})
-        nav = GDSNavigator.__new__(GDSNavigator)
-        nav._engine = engine
-        nav._storage = storage
-        nav._manifest = MagicMock()
+        solid = _forecast_solid([[v, v] for v in (1.0, 1.5, 2.0, 2.5)], False, 4.0)
+        pattern = _forecast_pattern([1.0, 1.0, 10.0], 10.1, None, [0.0] * 3, [1.0] * 3)
 
-        out = nav.solid_forecast("E", "p", current_delta_norm=4.0)
+        out = _forecast_nav(pattern, solid).solid_forecast(solid, "p")
         assert out["forecast_dims"] == 2
         assert out["forecast_theta_norm"] == round(float(np.sqrt(2.0)), 4)
         assert out["forecast_is_anomaly"] is True
         # The current state is judged in the full space.
         assert out["current_is_anomaly"] is False
+
+    def test_theta_forecast_reports_the_stored_verdict_as_current(self) -> None:
+        """A grouped θ pattern flags the row against its group θ (here lower than
+        the population θ): the present state is that stored flag."""
+        solid = _forecast_solid([[v, v] for v in (1.0, 1.5, 2.0, 2.5)], True, 4.0)
+        pattern = _forecast_pattern([3.0, 4.0], 5.0, None, [0.0, 0.0], [1.0, 1.0])
+
+        out = _forecast_nav(pattern, solid).solid_forecast(solid, "p")
+        assert out["current_is_anomaly"] is True  # population θ would say False (4 < 5)
+
+    def test_calibrated_forecast_takes_the_stored_verdict(self) -> None:
+        import numpy as np
+
+        solid = _forecast_solid([[x, x] for x in (5.0, 6.0, 7.0, 8.0)], True, 1.0)
+        pattern = _forecast_pattern([10.0, 10.0], 14.1, ("a", "b"), [0.0, 0.0], [1.0, 1.0])
+
+        out = _forecast_nav(pattern, solid).solid_forecast(solid, "p")
+        assert out["current_is_anomaly"] is True  # theta rule would say False (1.0 < 14.1)
+        assert "forecast_is_anomaly" not in out
+        assert out["last_slice_delta_norm"] == round(float(np.hypot(8.0, 8.0)), 4)
+
+    def test_forecast_skips_inactive_slices(self) -> None:
+        import numpy as np
+
+        # mu = 0.5, sigma = 0.1: shape 0 (no events) is delta -5 on both dims.
+        absence = [-5.0, -5.0]
+        seq = [[0.0, 0.0], absence, [1.0, 1.0], absence, [2.0, 2.0], absence]
+        solid = _forecast_solid(seq, False, 1.0)
+        pattern = _forecast_pattern([10.0, 10.0], 14.1, ("a", "b"), [0.5, 0.5], [0.1, 0.1])
+
+        out = _forecast_nav(pattern, solid).solid_forecast(solid, "p")
+        # last ACTIVE slice is [2, 2]; the absence vector [-5, -5] is skipped
+        assert out["last_slice_delta_norm"] == round(float(np.hypot(2.0, 2.0)), 4)
+
+    def test_forecast_ignores_slice_past_data_end(self) -> None:
+        from datetime import UTC, datetime
+
+        import numpy as np
+
+        # Daily windows; the data ends at noon of the last window (day 5), so
+        # that window holds half a day and is not extrapolated from.
+        end = datetime(2024, 1, 5, 12, tzinfo=UTC)
+        solid = _forecast_solid([[x, x] for x in (1.0, 2.0, 3.0, 4.0, 0.5)], False, 1.0)
+        pattern = _forecast_pattern(
+            [10.0, 10.0], 14.1, ("a", "b"), [0.0, 0.0], [1.0, 1.0], data_end=end
+        )
+        out = _forecast_nav(pattern, solid).solid_forecast(solid, "p")
+        assert out["last_slice_delta_norm"] == round(float(np.hypot(4.0, 4.0)), 4)
+        assert out["predicted_delta_norm"] > out["last_slice_delta_norm"]
+
+        # Without the censored slice fewer than three remain: no forecast.
+        short = _forecast_solid([[x, x] for x in (1.0, 2.0, 3.0)], False, 1.0)
+        pattern = _forecast_pattern(
+            [10.0, 10.0],
+            14.1,
+            ("a", "b"),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            data_end=datetime(2024, 1, 3, 12, tzinfo=UTC),
+        )
+        assert _forecast_nav(pattern, short).solid_forecast(short, "p") is None
 
 
 class TestGeometricPathDedupe:
@@ -451,3 +565,147 @@ class TestConsensusIncludesFocalEntity:
             "acc_pat", sample_size=2, top_n=50, include_keys=["E"]
         )
         assert "E" in {r["primary_key"] for r in with_focal}
+
+
+def _history_nav(shapes, pattern):
+    """A navigator whose storage holds one entity's raw temporal history."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+
+    stamps = [datetime(2024, 1, 1 + 2 * i, tzinfo=UTC) for i in range(len(shapes))]
+    table = pa.table({"timestamp": stamps, "shape_snapshot": [list(map(float, s)) for s in shapes]})
+    nav = object.__new__(GDSNavigator)
+    nav._storage = SimpleNamespace(
+        read_temporal=lambda *a, **k: table,
+        read_sphere=lambda: SimpleNamespace(patterns={"p": pattern}),
+    )
+    nav._manifest = SimpleNamespace(agent_id=None)
+    nav._temporal_data_end = lambda _pid: None
+    return nav, stamps
+
+
+def _solid_over(nav_stamps, shapes, pattern, keep):
+    """The solid build_solid returns for the windows ``keep`` (a time filter)."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from hypertopos.engine.geometry import slice_deltas
+
+    deltas = slice_deltas(np.asarray(shapes, dtype=np.float64), pattern).astype(np.float32)
+    slices = [
+        SimpleNamespace(
+            slice_index=i,
+            timestamp=nav_stamps[i],
+            delta_snapshot=deltas[i],
+            delta_norm_snapshot=0.0,
+        )
+        for i in keep
+    ]
+    base = SimpleNamespace(is_anomaly=False, delta_norm=0.0)
+    return SimpleNamespace(primary_key="E", pattern_id="p", slices=slices, base_polygon=base)
+
+
+def _two_dim_pattern():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    return SimpleNamespace(
+        pattern_id="p",
+        temporal_data_end=None,
+        mu=np.array([0.23116264, 0.41627613], dtype=np.float32),
+        sigma_diag=np.array([0.19061434, 0.20716552], dtype=np.float32),
+        dimension_weights=None,
+        score_dims=("a", "b"),
+    )
+
+
+def test_solid_active_mask_marks_empty_windows():
+    """Empty windows are inactive (read from the raw history, no float32 round trip)."""
+    pattern = _two_dim_pattern()
+    shapes = [[0.25, 0.5], [0.0, 0.0], [0.875, 0.5], [0.0, 0.0]]
+    nav, stamps = _history_nav(shapes, pattern)
+    solid = _solid_over(stamps, shapes, pattern, keep=range(4))
+    assert nav.solid_active_mask(solid, pattern).tolist() == [True, False, True, False]
+
+
+def test_solid_active_mask_of_time_filtered_solid_uses_full_history():
+    """A solid cut to its silent tail: every slice is inactive, no forecast."""
+    pattern = _two_dim_pattern()
+    # A broadcast dim (b = 0.5 in every window) and an active start, then silence.
+    shapes = [[0.25, 0.5], [0.5, 0.5], [0.75, 0.5]] + [[0.0, 0.5]] * 4
+    nav, stamps = _history_nav(shapes, pattern)
+    tail = _solid_over(stamps, shapes, pattern, keep=range(3, 7))
+    assert nav.solid_active_mask(tail, pattern).tolist() == [False] * 4
+    assert nav.solid_forecast(tail, "p") is None
+
+
+def test_emerging_scan_uses_the_entity_forecast():
+    """include_emerging reads the same forecast as get_solid: active slices only,
+    the partial last window left out, the present judged by the stored verdict."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pyarrow as pa
+
+    nav = GDSNavigator.__new__(GDSNavigator)
+    nav._storage = MagicMock()
+    nav._storage.read_geometry.return_value = pa.table({"primary_key": ["A", "B"]})
+    nav._engine = MagicMock()
+    nav._engine.build_solid.side_effect = lambda pk, *_: SimpleNamespace(primary_key=pk)
+    nav._manifest = None
+    forecasts = {
+        "A": {
+            "forecast_is_anomaly": True,
+            "current_is_anomaly": False,
+            "predicted_delta_norm": 9.0,
+            "current_delta_norm": 2.0,
+            "reliability": "high",
+        },
+        "B": None,
+    }
+    nav.solid_forecast = lambda solid, pid: forecasts[solid.primary_key]  # type: ignore[method-assign]
+    pattern = SimpleNamespace(score_dims=None, theta_norm=5.0)
+    out = nav._find_emerging("p", 1, pattern, True, 0, 10)
+    assert out == [
+        {
+            "primary_key": "A",
+            "current_delta_norm": 2.0,
+            "predicted_delta_norm": 9.0,
+            "reliability": "high",
+        }
+    ]
+
+
+def test_emerging_entry_keeps_the_forecast_caveats():
+    """A stale or sub-space forecast keeps its explanation in the emerging list."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pyarrow as pa
+
+    nav = GDSNavigator.__new__(GDSNavigator)
+    nav._storage = MagicMock()
+    nav._storage.read_geometry.return_value = pa.table({"primary_key": ["A"]})
+    nav._engine = MagicMock()
+    nav._engine.build_solid.side_effect = lambda pk, *_: SimpleNamespace(primary_key=pk)
+    nav._manifest = None
+    forecast = {
+        "forecast_is_anomaly": True,
+        "current_is_anomaly": False,
+        "predicted_delta_norm": 9.0,
+        "current_delta_norm": 2.0,
+        "reliability": "low",
+        "forecast_dims": 2,
+        "forecast_theta_norm": 1.4142,
+        "stale_warning": "last active slice is old",
+    }
+    nav.solid_forecast = lambda solid, pid: forecast  # type: ignore[method-assign]
+    out = nav._find_emerging("p", 1, SimpleNamespace(score_dims=None), True, 0, 10)
+    assert out is not None
+    assert out[0]["forecast_theta_norm"] == 1.4142
+    assert out[0]["forecast_dims"] == 2
+    assert out[0]["stale_warning"] == "last active slice is old"

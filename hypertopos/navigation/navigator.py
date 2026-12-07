@@ -18,6 +18,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from hypertopos.engine.verdict import dimension_entries
 from hypertopos.model.objects import Edge, Point, Polygon, Solid
 from hypertopos.model.sphere import (
     BranchDiffReport,
@@ -109,6 +110,10 @@ def label_aware_unavailable_reason(sphere: Any, pattern_id: str) -> str:
     )
 
 
+# Detectors whose p describes the entity's segment rather than the entity:
+# they can support an anomaly, never dissent from one.
+_SEGMENT_LEVEL_DETECTORS = frozenset({"segment_shift"})
+
 _NAVIGATION_RECOVERABLE_ERRORS = (
     OSError,
     ValueError,
@@ -169,11 +174,15 @@ def _auroc_rank_sum(scores: np.ndarray, labels: np.ndarray) -> float:
     return (rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
-def _score_fields(row: dict[str, Any]) -> dict[str, Any]:
-    """Calibrated-score fields of a geometry row, as ``Polygon`` keyword arguments."""
+def _score_fields(row: dict[str, Any], calibrated: bool) -> dict[str, Any]:
+    """Calibrated-score fields of a geometry row, as ``Polygon`` keyword arguments.
+
+    ``conformal_p`` only on a calibrated pattern (see ``engine.geometry._score_fields``).
+    """
     score_delta = row.get("score_delta")
+    p = row.get("conformal_p") if calibrated else None
     return {
-        "conformal_p": None if row.get("conformal_p") is None else float(row["conformal_p"]),
+        "conformal_p": None if p is None else float(p),
         "anomaly_score": None if row.get("anomaly_score") is None else float(row["anomaly_score"]),
         "score_delta": None if score_delta is None else np.array(score_delta, dtype=np.float32),
         "score_group": row.get("score_group"),
@@ -212,9 +221,62 @@ def _written_since_calibration(pattern: Any, updated_at: datetime | None) -> boo
     return bool(updated_at > calibrated)
 
 
+def _drift_direction(early: np.ndarray, late: np.ndarray) -> tuple[float, str]:
+    """Gradient alignment of a drift and its label.
+
+    Alignment is the radially-inward component of ``late - early`` relative to
+    the early endpoint: +1 aimed at the centre, 0 tangential, -1 straight out.
+    ``normalizing`` needs the drift aimed inward AND ending closer to the centre;
+    a drift aimed inward that passes the centre and ends further out is
+    ``deteriorating``.
+    """
+    diff = late - early
+    displacement = float(np.linalg.norm(diff))
+    early_norm = float(np.linalg.norm(early))
+    if displacement <= 1e-9 or early_norm <= 1e-9:
+        return 0.0, "neutral"
+    alignment = float(-np.dot(diff, early) / (displacement * early_norm))
+    late_norm = float(np.linalg.norm(late))
+    if alignment < -0.3 or (alignment > 0.3 and late_norm > early_norm):
+        return alignment, "deteriorating"
+    if alignment > 0.3 and late_norm < early_norm:
+        return alignment, "normalizing"
+    return alignment, "neutral"
+
+
+def _reference_in_sample(ref: Any) -> bool:
+    """True for a reference built before out-of-fold calibration: it scored its own
+    rows in sample, so rows written after it are over-flagged."""
+    from hypertopos.engine import robust
+
+    n_ref = int(ref.n_fitted)
+    return ref.mahal_sorted_oof is None and (
+        2 * robust.OOF_FOLDS <= n_ref <= robust.OOF_MAX_ROWS_PER_DIM * len(ref.dims)
+    )
+
+
 def _uses_calibrated_score(pattern: Any) -> bool:
     """True when the pattern stores the calibrated evidence score (``score_dims``)."""
     return bool(getattr(pattern, "score_dims", None))
+
+
+def _epoch_us(t: datetime) -> int:
+    """UTC microseconds since the epoch (naive datetimes read as UTC)."""
+    t = t if t.tzinfo is not None else t.replace(tzinfo=UTC)
+    return (t - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+
+
+def _past_data_end(data_end_us: int, starts_us: Any, slice_idx: Any, i: int) -> bool:
+    """Whether window ``i`` of an entity ends after the data end (right-censored).
+
+    Such a window covers only part of its span. ``starts_us`` / ``slice_idx`` are the
+    entity's window starts and grid positions in time order; the window length is
+    the start gap over the position gap of the first and last window.
+    """
+    if int(slice_idx[-1]) == int(slice_idx[0]):
+        return False
+    step = (int(starts_us[-1]) - int(starts_us[0])) / (int(slice_idx[-1]) - int(slice_idx[0]))
+    return int(starts_us[i]) + step > data_end_us
 
 
 def _densest_window(
@@ -344,17 +406,13 @@ def _population_drift(
     return (p_distribution, p_dims, drifted) if is_drift else None
 
 
-def _anomaly_filter(pattern: Any) -> str | None:
-    """Lance filter for the entities ``find_anomalies`` counts as anomalous.
+def _anomaly_filter(pattern: Any) -> str:
+    """Lance filter for the entities counted as anomalous: the stored ``is_anomaly``.
 
-    A calibrated pattern uses its stored ``is_anomaly`` (the alarm budget); any
-    other pattern uses ``delta_norm`` at or above the global θ, since its stored
-    ``is_anomaly`` may follow per-group thresholds. None when θ is zero.
+    The stored flag is the verdict on every pattern: the alarm budget on a
+    calibrated pattern, the row's own (group) θ on any other.
     """
-    if _uses_calibrated_score(pattern):
-        return "is_anomaly = true"
-    theta_norm = float(np.linalg.norm(pattern.theta))
-    return f"delta_norm >= {theta_norm}" if theta_norm > 0.0 else None
+    return "is_anomaly = true"
 
 
 def _score_dim_name(dim_label: str, requested: str, score_dims: tuple[str, ...]) -> str | None:
@@ -366,13 +424,9 @@ def _score_dim_name(dim_label: str, requested: str, score_dims: tuple[str, ...])
     return None
 
 
-def _count_anomalies(pattern: Any, table: pa.Table, theta_norm: float) -> int:
-    """Rows of ``table`` (``delta_norm``, ``is_anomaly``) anomalous by ``_anomaly_filter``."""
-    if _uses_calibrated_score(pattern):
-        return int(pc.sum(pc.fill_null(table["is_anomaly"], False)).as_py() or 0)
-    if theta_norm <= 0.0:
-        return 0
-    return int(pc.sum(pc.greater_equal(table["delta_norm"], theta_norm)).as_py() or 0)
+def _count_anomalies(pattern: Any, table: pa.Table) -> int:
+    """Rows of ``table`` flagged by the stored ``is_anomaly`` (see ``_anomaly_filter``)."""
+    return int(pc.sum(pc.fill_null(table["is_anomaly"], False)).as_py() or 0)
 
 
 def _reject_shape_space_options_on_calibrated(
@@ -955,6 +1009,10 @@ class GDSNavigator:
         self._position: Point | Polygon | Solid | None = None
         self._last_total_pre_geometry_filter: int | None = None
         self._dead_dim_cache: dict[tuple[str, int], list[int]] = {}
+        self._untracked_dims_cache: dict[tuple[str, int], list[str]] = {}
+        self._calibration_state_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._group_key_cache: dict[tuple[str, int, str], dict[str, str]] = {}
+        self._temporal_data_end_cache: dict[str, datetime | None] = {}
         self._cross_pattern_map: dict[str, dict[str, str]] = {}
         self._chain_reverse_index: dict[tuple[str, int], dict[str, list[str]]] = {}
         self._anomaly_map_cache: dict[tuple[str, int], dict[str, bool]] = {}
@@ -1253,28 +1311,81 @@ class GDSNavigator:
         return version
 
     def dead_dim_indices(self, pattern_id: str) -> list[int]:
-        """Return dimension indices with near-zero variance (< 0.01) in the population.
+        """Indices of the dims whose values do not vary across the population.
 
-        Samples up to 200 geometry rows. Cached per (pattern_id, version).
+        The ``dead_dim`` rule of ``sphere_overview``'s dim-quality warnings, so
+        both name the same dims. Cached per (pattern_id, version).
         """
         version = self._resolve_version(pattern_id)
         key = (pattern_id, version)
         if key in self._dead_dim_cache:
             return self._dead_dim_cache[key]
-        geo = self._storage.read_geometry(pattern_id, version, columns=["delta"])
-        deltas_raw = geo["delta"].to_pylist()
-        if len(deltas_raw) > 200:
-            rng = np.random.default_rng(42)
-            idx = rng.choice(len(deltas_raw), 200, replace=False)
-            deltas_raw = [deltas_raw[int(i)] for i in idx]
-        if not deltas_raw:
-            self._dead_dim_cache[key] = []
-            return []
-        deltas = np.array(deltas_raw, dtype=np.float32)
-        variances = np.var(deltas, axis=0)
-        dead = [int(i) for i in range(len(variances)) if variances[i] < 0.01]
+        pattern = self._storage.read_sphere().patterns[pattern_id]
+        # By position: a property may share its label with a relation.
+        dead: list[int] = []
+        self._compute_dim_quality_warnings(pattern, self._flat_score_dims(pattern), dead)
         self._dead_dim_cache[key] = dead
         return dead
+
+    def _flat_score_dims(self, pattern: Pattern) -> frozenset[str] | None:
+        """Score dims of a calibrated pattern whose reference sketch is flat, or
+        None when unknown (no calibrated score, or no readable reference)."""
+        if not _uses_calibrated_score(pattern):
+            return None
+        try:
+            return self._storage.read_reference_flat_dims(pattern.pattern_id)
+        except (GDSError, OSError, KeyError):
+            return None
+
+    _UNTRACKED_PROBE_ENTITIES = 2000
+
+    def temporal_untracked_dims(self, pattern_id: str) -> list[str]:
+        """Structural dims the temporal slices do not follow over time.
+
+        A dim counts as untracked when it holds one value across every slice of
+        every probed entity with two or more slices (up to 2,000 entities, fixed
+        seed). The build broadcasts static columns into each window and writes
+        inter-event-time and graph-algorithm dims as zero, so their
+        slice-to-slice change is always 0 and says nothing. Without an entity of
+        two or more slices nothing can be told, and the list is empty. Cached per
+        (pattern, version).
+        """
+        import random
+
+        from hypertopos.engine.geometry import tracked_slice_dims
+
+        version = self._resolve_version(pattern_id)
+        key = (pattern_id, version)
+        if key in self._untracked_dims_cache:
+            return self._untracked_dims_cache[key]
+        pattern = self._storage.read_sphere().patterns[pattern_id]
+        pks = self._storage.read_geometry(pattern_id, version, columns=["primary_key"])[
+            "primary_key"
+        ].to_pylist()
+        keys = random.Random(0).sample(pks, min(len(pks), self._UNTRACKED_PROBE_ENTITIES))
+        batches = list(self._storage.read_temporal_batched(pattern_id, keys=keys))
+        out: list[str] = []
+        if batches:
+            tbl = pa.Table.from_batches(batches).sort_by(
+                [("primary_key", "ascending"), ("timestamp", "ascending")]
+            )
+            pk_arr = tbl["primary_key"].to_numpy(zero_copy_only=False)
+            starts = np.flatnonzero(np.r_[True, pk_arr[1:] != pk_arr[:-1]])
+            counts = np.diff(np.r_[starts, len(pk_arr)])
+            if (counts >= 2).any():
+                width = len(tbl["shape_snapshot"][0])
+                shapes = pc.list_flatten(tbl["shape_snapshot"]).to_numpy().reshape(-1, width)
+                # One slice cannot show whether a dim varies: probe multi-slice entities only.
+                multi = np.repeat(counts >= 2, counts)
+                kept_counts = counts[counts >= 2]
+                tracked = tracked_slice_dims(shapes[multi], np.r_[0, np.cumsum(kept_counts)[:-1]])
+                labels = pattern.dim_labels or (
+                    [r.line_id for r in pattern.relations] + list(pattern.prop_columns)
+                )
+                n_rel = min(len(pattern.relations), width)
+                out = [labels[i] for i in range(n_rel) if not tracked[i]]
+        self._untracked_dims_cache[key] = out
+        return out
 
     _LIGHT_COLUMNS = [
         "primary_key",
@@ -1406,7 +1517,7 @@ class GDSNavigator:
 
     def _attach_reliability_flags(
         self,
-        polygons: list[Polygon],
+        polygons: list[Any],
         *,
         pattern: Any,
     ) -> None:
@@ -1417,7 +1528,7 @@ class GDSNavigator:
         is consistent across surfaces: the shape-space ``delta`` on a pattern
         scored by ``delta_norm``, the Shapley split of the ``mahal`` evidence
         on a calibrated pattern, which then also gets ``anomaly_dimensions``
-        (``{dim, z, mahal_share}``, top 3 above 5 %). Sanitises
+        (``{dim, z, pct_of_total}``, top 3 above 5 %). Sanitises
         ``anomaly_confidence`` (``NaN`` / ``±inf`` → ``None``) per the
         strict-JSON convention.
         """
@@ -1428,44 +1539,46 @@ class GDSNavigator:
                 return
             from hypertopos.engine import robust
 
-            references: dict[str | None, tuple[Any, np.ndarray]] = {}
+            by_group: dict[str | None, list[Any]] = {}
             for poly in polygons:
                 if poly.score_delta is None:
                     continue
                 group = poly.score_group if pattern.score_per_group else None
-                if group not in references:
-                    found = self._storage.read_reference(pattern.pattern_id, group=group)
-                    references[group] = (found, np.linalg.pinv(found.lw_precision, hermitian=True))
-                ref, cov = references[group]
-                z = np.asarray(poly.score_delta, dtype=np.float64)
-                shares = robust.dim_shares(ref, z, cov)
-                top = int(np.argmax(shares))
-                poly.reliability_flags = {  # type: ignore[attr-defined]
-                    "single_dim_driven": bool(shares[top] > _DOMINANT_DIM_MASS_SHARE_THRESHOLD),
-                    "dominant_dim": ref.dims[top],
-                    "dominant_dim_share": round(float(shares[top]), 4),
-                    "flags": (
-                        ["single_dim_driven"]
-                        if shares[top] > _DOMINANT_DIM_MASS_SHARE_THRESHOLD
-                        else []
-                    ),
-                }
-                poly.anomaly_dimensions = [  # type: ignore[attr-defined]
-                    {
-                        "dim": ref.dims[i],
-                        "z": round(float(z[i]), 4),
-                        "mahal_share": float(shares[i]),
-                    }
-                    for i in np.argsort(-shares, kind="stable")[:3]
-                    if shares[i] > 0.05
-                ]
+                by_group.setdefault(group, []).append(poly)
+            for group, members in by_group.items():
+                ref = self._storage.read_reference(pattern.pattern_id, group=group)
+                z_rows = np.asarray([m.score_delta for m in members], dtype=np.float64)
+                # One vectorised Shapley split per reference, not one per row.
+                share_rows = robust.dim_shares_rows(ref, z_rows)
+                for poly, z, shares in zip(members, z_rows, share_rows, strict=True):
+                    self._attach_calibrated_flags(poly, ref, z, shares)
             return
         for poly in polygons:
-            poly.reliability_flags = compute_reliability_flags(  # type: ignore[attr-defined]
+            poly.reliability_flags = compute_reliability_flags(
                 poly.delta,
                 pattern=pattern,
                 anomaly_confidence=poly.anomaly_confidence,
             )
+
+    @staticmethod
+    def _attach_calibrated_flags(poly: Any, ref: Any, z: np.ndarray, shares: np.ndarray) -> None:
+        """``reliability_flags`` and ``anomaly_dimensions`` of one calibrated row."""
+        top = int(np.argmax(shares))
+        driven = bool(shares[top] > _DOMINANT_DIM_MASS_SHARE_THRESHOLD)
+        poly.reliability_flags = {
+            "single_dim_driven": driven,
+            "dominant_dim": ref.dims[top],
+            "dominant_dim_share": round(float(shares[top]), 4),
+            "flags": ["single_dim_driven"] if driven else [],
+        }
+        poly.anomaly_dimensions = dimension_entries(
+            list(ref.dims), z, 100.0 * shares, value_key="z"
+        )
+
+    def _reliability_flags_of(self, poly: Any, *, pattern: Any) -> dict[str, Any] | None:
+        """``reliability_flags`` of one polygon, by the rule its pattern is scored with."""
+        self._attach_reliability_flags([poly], pattern=pattern)
+        return getattr(poly, "reliability_flags", None)
 
     @staticmethod
     def _attach_signed_confidence_fields(
@@ -2316,7 +2429,7 @@ class GDSNavigator:
                         if row.get("anomaly_confidence") is None
                         else float(row["anomaly_confidence"])
                     ),
-                    **_score_fields(row),
+                    **_score_fields(row, calibrated),
                 )
             )
 
@@ -2467,8 +2580,6 @@ class GDSNavigator:
         if _uses_calibrated_score(pattern):
             return []
 
-        from hypertopos.engine.forecast import forecast_anomaly_status
-
         non_anom_geo = self._storage.read_geometry(
             pattern_id,
             version,
@@ -2477,33 +2588,30 @@ class GDSNavigator:
         )
         candidate_keys = non_anom_geo["primary_key"].to_pylist()[:100]
 
+        # The entity forecast of get_solid: active slices only, the partial last
+        # window left out, θ of the sliced dims, the present = the stored verdict.
         emerging: list[dict[str, Any]] = []
         for pk in candidate_keys:
             try:
                 solid = self._engine.build_solid(pk, pattern_id, self._manifest)
-                if len(solid.slices) >= 3:
-                    deltas = [s.delta_snapshot for s in solid.slices]
-                    base_delta_norm = float(solid.base_polygon.delta_norm)
-                    af = forecast_anomaly_status(
-                        deltas,
-                        pattern.theta_norm,
-                        horizon=1,
-                        current_delta_norm=base_delta_norm,
-                    )
-                    if af.forecast_is_anomaly and not af.current_is_anomaly:
-                        emerging.append(
-                            {
-                                "primary_key": pk,
-                                "current_delta_norm": round(base_delta_norm, 4),
-                                "predicted_delta_norm": round(
-                                    af.predicted_delta_norm,
-                                    4,
-                                ),
-                                "reliability": af.reliability,
-                            }
-                        )
+                forecast = self.solid_forecast(solid, pattern_id)
             except _NAVIGATION_RECOVERABLE_ERRORS:
-                pass
+                continue
+            if (
+                forecast
+                and forecast.get("forecast_is_anomaly")
+                and not forecast.get("current_is_anomaly")
+            ):
+                entry = {
+                    "primary_key": pk,
+                    "current_delta_norm": forecast["current_delta_norm"],
+                    "predicted_delta_norm": forecast["predicted_delta_norm"],
+                    "reliability": forecast["reliability"],
+                }
+                for caveat in ("forecast_dims", "forecast_theta_norm", "stale_warning"):
+                    if caveat in forecast:
+                        entry[caveat] = forecast[caveat]
+                emerging.append(entry)
 
         emerging.sort(key=lambda e: e["predicted_delta_norm"], reverse=True)
         return emerging[:top_n]
@@ -2515,6 +2623,8 @@ class GDSNavigator:
         theta_norm = float(np.linalg.norm(pattern.theta))
 
         bucket_labels = ["0–0.25θ", "0.25θ–0.5θ", "0.5θ–0.75θ", "0.75θ–θ", "θ–1.5θ", "1.5θ+"]
+        # Calibrated patterns cluster by the score coordinates that decided the verdict.
+        score_cols = ["score_delta"] if _uses_calibrated_score(pattern) else []
 
         # Try geometry stats cache — avoids loading the large delta column for
         # percentile and count fields (O(1) vs O(n) full scan on 1M datasets).
@@ -2533,18 +2643,19 @@ class GDSNavigator:
             }
 
             if total == 0:
-                return {
-                    "pattern_id": pattern_id,
-                    "total_entities": 0,
-                    "total_anomalies": 0,
-                    "anomaly_rate": 0.0,
-                    "theta_norm": round(theta_norm, 4),
-                    "clusters": [],
-                    "delta_norm_percentiles": dict.fromkeys(
+                return self._summary_payload(
+                    pattern,
+                    pattern_id=pattern_id,
+                    total_entities=0,
+                    total_anomalies=0,
+                    anomaly_rate=None,
+                    theta_norm=theta_norm,
+                    clusters=[],
+                    delta_norm_percentiles=dict.fromkeys(
                         ["p50", "p75", "p90", "p95", "p99", "max"], 0.0
                     ),
-                    "delta_norm_distribution": dict.fromkeys(bucket_labels, 0),
-                }
+                    delta_norm_distribution=dict.fromkeys(bucket_labels, 0),
+                )
 
             # Distribution scan: skip large delta column — only delta_norm needed.
             dist_table = self._storage.read_geometry(
@@ -2553,7 +2664,7 @@ class GDSNavigator:
                 columns=["primary_key", "delta_norm", "is_anomaly"],
             )
             norms_arr = dist_table["delta_norm"].to_numpy().astype(np.float64)
-            anomaly_count = _count_anomalies(pattern, dist_table, theta_norm)
+            anomaly_count = _count_anomalies(pattern, dist_table)
 
             # Theta-relative distribution from the dist_table norms
             if theta_norm > 0:
@@ -2566,42 +2677,38 @@ class GDSNavigator:
                 distribution["0–0.25θ"] = total
 
             # Load delta only for anomalous rows (typically <5% of total) for cluster breakdown.
-            anomaly_filter = _anomaly_filter(pattern)
-            anomaly_table = (
-                self._storage.read_geometry(
-                    pattern_id,
-                    version,
-                    columns=["primary_key", "delta"],
-                    filter=anomaly_filter,
-                )
-                if anomaly_filter is not None
-                else dist_table.select(["primary_key"]).slice(0, 0)
+            anomaly_table = self._storage.read_geometry(
+                pattern_id,
+                version,
+                columns=["primary_key", "delta", *score_cols],
+                filter=_anomaly_filter(pattern),
             )
         else:
             # Cache miss: full scan including delta column (backwards compatibility)
             table = self._storage.read_geometry(
                 pattern_id,
                 version,
-                columns=["primary_key", "delta", "delta_norm", "is_anomaly"],
+                columns=["primary_key", "delta", "delta_norm", "is_anomaly", *score_cols],
             )
             total = table.num_rows
 
             if total == 0:
-                return {
-                    "pattern_id": pattern_id,
-                    "total_entities": 0,
-                    "total_anomalies": 0,
-                    "anomaly_rate": 0.0,
-                    "theta_norm": round(theta_norm, 4),
-                    "clusters": [],
-                    "delta_norm_percentiles": dict.fromkeys(
+                return self._summary_payload(
+                    pattern,
+                    pattern_id=pattern_id,
+                    total_entities=0,
+                    total_anomalies=0,
+                    anomaly_rate=None,
+                    theta_norm=theta_norm,
+                    clusters=[],
+                    delta_norm_percentiles=dict.fromkeys(
                         ["p50", "p75", "p90", "p95", "p99", "max"], 0.0
                     ),
-                    "delta_norm_distribution": dict.fromkeys(bucket_labels, 0),
-                }
+                    delta_norm_distribution=dict.fromkeys(bucket_labels, 0),
+                )
 
             norms_arr = table["delta_norm"].to_numpy().astype(np.float64)
-            anomaly_count = _count_anomalies(pattern, table, theta_norm)
+            anomaly_count = _count_anomalies(pattern, table)
             percentiles = {
                 "p50": round(float(np.percentile(norms_arr, 50)), 4),
                 "p75": round(float(np.percentile(norms_arr, 75)), 4),
@@ -2621,84 +2728,68 @@ class GDSNavigator:
                 distribution = dict.fromkeys(bucket_labels, 0)
                 distribution["0–0.25θ"] = total
 
-            if _uses_calibrated_score(pattern):
-                anomaly_table = table.filter(pc.fill_null(table["is_anomaly"], False))
-            elif theta_norm > 0.0:
-                anomaly_mask = pc.greater_equal(table["delta_norm"], theta_norm)
-                anomaly_table = table.filter(anomaly_mask)
-            else:
-                anomaly_table = table.slice(0, 0)  # empty — no anomalies when theta=0
+            anomaly_table = table.filter(pc.fill_null(table["is_anomaly"], False))
 
-        # Build cluster breakdown from anomalous rows (uses delta column).
-        # Group by label: a rounded continuous delta is unique per entity, so
-        # grouping by it gave one "cluster" per anomaly.
-        from hypertopos.engine.geometry import cluster_dim_names, cluster_label
+        # Clusters by the signed driving dimension of each anomaly; the driving
+        # dimension shares are taken over every anomaly, before truncation.
+        from hypertopos.engine.geometry import cluster_dim_names, driver_clusters, driver_shares
 
-        dim_names = cluster_dim_names(pattern)
-        clusters: dict[str, list[int]] = {}
-        anom_rounded = np.zeros((0, 0))
-        anom_pks: list[Any] = []
-        if anomaly_table.num_rows > 0:
-            anom_rounded = np.round(delta_matrix_from_arrow(anomaly_table), 1)
-            anom_pks = anomaly_table["primary_key"].to_pylist()
-            for i in range(anomaly_table.num_rows):
-                label = cluster_label(anom_rounded[i].tolist(), dim_names)
-                clusters.setdefault(label, []).append(i)
-        cluster_list: list[dict[str, Any]] = [
-            {
-                "delta": np.round(anom_rounded[rows].mean(axis=0), 1).tolist(),
-                "label": label,
-                "count": len(rows),
-                "examples": [str(anom_pks[i]) for i in rows[:3]],
-            }
-            for label, rows in sorted(clusters.items(), key=lambda x: -len(x[1]))
-        ]
-
+        use_score = (
+            "score_delta" in anomaly_table.column_names
+            and anomaly_table["score_delta"].null_count == 0
+        )
+        if use_score:
+            names = list(pattern.score_dims or ())
+            matrix = (
+                pc.list_flatten(anomaly_table["score_delta"])
+                .to_numpy(zero_copy_only=False)
+                .astype(np.float32)
+                .reshape(anomaly_table.num_rows, -1)
+                if anomaly_table.num_rows > 0
+                else np.zeros((0, len(names)), dtype=np.float32)
+            )
+        else:
+            names = cluster_dim_names(pattern)
+            matrix = (
+                delta_matrix_from_arrow(anomaly_table)
+                if anomaly_table.num_rows > 0
+                else np.zeros((0, len(names)), dtype=np.float32)
+            )
+        cluster_list = driver_clusters(matrix, names, anomaly_table["primary_key"].to_pylist())
+        top_driving_dimensions = driver_shares(matrix, names)
         total_clusters = len(cluster_list)
         truncated = max_clusters > 0 and total_clusters > max_clusters
         if truncated:
             cluster_list = cluster_list[:max_clusters]
 
-        # Compute top_driving_dimensions from cluster data
-        labels = pattern.dim_labels
-        dim_sq_totals = np.zeros(len(labels), dtype=np.float64)
-        total_weight = 0.0
-        for cluster in cluster_list:
-            delta = np.array(cluster["delta"], dtype=np.float32)
-            sq = delta**2
-            count = cluster["count"]
-            delta_norm_c = float(np.linalg.norm(delta))
-            weight = delta_norm_c * count
-            dim_sq_totals += sq * weight
-            total_weight += weight
-        if total_weight > 1e-10:
-            pcts = dim_sq_totals / dim_sq_totals.sum() * 100
-            top_idx = np.argsort(pcts)[::-1]
-            top_driving_dimensions = [
-                {
-                    "dim": int(i),
-                    "label": labels[i],
-                    "mean_contribution_pct": round(float(pcts[i]), 1),
-                }
-                for i in top_idx
-                if pcts[i] > 3.0
-            ]
-        else:
-            top_driving_dimensions = []
+        return self._summary_payload(
+            pattern,
+            pattern_id=pattern_id,
+            total_entities=total,
+            total_anomalies=anomaly_count,
+            anomaly_rate=round(anomaly_count / total, 4),
+            theta_norm=theta_norm,
+            clusters=cluster_list,
+            total_clusters=total_clusters,
+            clusters_truncated=truncated,
+            delta_norm_percentiles=percentiles,
+            delta_norm_distribution=distribution,
+            top_driving_dimensions=top_driving_dimensions,
+        )
 
-        return {
-            "pattern_id": pattern_id,
-            "total_entities": total,
-            "total_anomalies": anomaly_count,
-            "anomaly_rate": round(anomaly_count / total, 4),
-            "theta_norm": round(theta_norm, 4),
-            "clusters": cluster_list,
-            "total_clusters": total_clusters,
-            "clusters_truncated": truncated,
-            "delta_norm_percentiles": percentiles,
-            "delta_norm_distribution": distribution,
-            "top_driving_dimensions": top_driving_dimensions,
-        }
+    @staticmethod
+    def _summary_payload(pattern: Any, *, theta_norm: float, **fields: Any) -> dict[str, Any]:
+        """``anomaly_summary`` result; θ evidence only on a pattern flagged by θ.
+
+        On a calibrated pattern θ decides nothing, so ``theta_norm`` and the
+        θ-relative ``delta_norm_distribution`` are left out.
+        """
+        if _uses_calibrated_score(pattern):
+            fields.pop("delta_norm_distribution", None)
+            return fields
+        payload = dict(fields)
+        payload["theta_norm"] = round(theta_norm, 4)
+        return payload
 
     def aggregate_anomalies(
         self,
@@ -2738,7 +2829,7 @@ class GDSNavigator:
             pattern_id,
             version,
             columns=["primary_key", "delta_norm"],
-            filter=_anomaly_filter(pattern) or "is_anomaly = true",
+            filter=_anomaly_filter(pattern),
             sample_size=sample_size,
         )
         total = self._storage.count_geometry_rows(pattern_id)
@@ -3095,7 +3186,7 @@ class GDSNavigator:
                     score_rank_pct=(
                         None if row.get("score_rank_pct") is None else float(row["score_rank_pct"])
                     ),
-                    **_score_fields(row),
+                    **_score_fields(row, _uses_calibrated_score(_ep)),
                 )
             )
 
@@ -3213,7 +3304,7 @@ class GDSNavigator:
                 score_rank_pct=(
                     None if row.get("score_rank_pct") is None else float(row["score_rank_pct"])
                 ),
-                **_score_fields(row),
+                **_score_fields(row, _uses_calibrated_score(pattern)),
             )
             results.append((polygon, signed_dist))
         results.sort(key=lambda x: abs(x[1]))
@@ -3656,13 +3747,14 @@ class GDSNavigator:
             if not dim_mask:
                 raise ValueError("dim_mask must be non-empty")
             pattern = sphere.patterns[pattern_id]
-            labels = pattern.dim_labels
             dim_mask_indices = []
             for name in dim_mask:
-                if name in labels:
-                    dim_mask_indices.append(labels.index(name))
-                else:
-                    raise ValueError(f"Unknown dimension '{name}' in dim_mask. Available: {labels}")
+                try:
+                    dim_mask_indices.append(pattern.dim_index(name))
+                except ValueError as err:
+                    raise ValueError(
+                        f"Unknown dimension '{name}' in dim_mask. Available: {pattern.dim_labels}"
+                    ) from err
         if metric not in ("L2", "cosine"):
             raise ValueError(f"metric must be 'L2' or 'cosine', got '{metric}'")
 
@@ -7123,7 +7215,7 @@ class GDSNavigator:
             theta_norm,
             dim_labels,
         )
-        ref_witness = {d["label"] for d in ref_witness_struct.get("witness_dims", [])}
+        ref_witness = {d["dim"] for d in ref_witness_struct.get("witness_dims", [])}
         target_witness_size = len(ref_witness)
 
         # Trajectory feature for the reference entity (auto-detect when None)
@@ -7234,7 +7326,7 @@ class GDSNavigator:
                 theta_norm,
                 dim_labels,
             )
-            cand_witness = {d["label"] for d in cand_witness_struct.get("witness_dims", [])}
+            cand_witness = {d["dim"] for d in cand_witness_struct.get("witness_dims", [])}
             witness_overlap = self._engine.witness_jaccard(ref_witness, cand_witness)
 
             if witness_overlap < cfg.min_witness_overlap:
@@ -7324,61 +7416,125 @@ class GDSNavigator:
             },
         )
 
-    def solid_forecast(
-        self,
-        primary_key: str,
-        pattern_id: str,
-        current_delta_norm: float | None = None,
-    ) -> dict[str, Any] | None:
-        """Forecast anomaly status for an entity's solid.
+    def solid_active_mask(self, solid: Solid, pattern: Pattern) -> np.ndarray:
+        """Which of the solid's slices hold activity (the rule π9 measures drift over).
 
-        Returns None if the solid has fewer than 3 slices (insufficient history).
-        When current_delta_norm is provided, it is used for current_is_anomaly
-        instead of the last slice norm.
+        The rule is applied to the entity's whole stored history (raw shape
+        snapshots), so a solid cut to a time range gets the same verdict per
+        window as the full one: which dims vary is a property of the history,
+        not of the range asked for.
         """
-        solid = self._engine.build_solid(primary_key, pattern_id, self._manifest)
-        if len(solid.slices) < 3:
+        if not solid.slices:
+            return np.zeros(0, dtype=bool)
+        table = self._storage.read_temporal(
+            solid.pattern_id, solid.primary_key, agent_id=self._manifest.agent_id
+        )
+        rows = table.select(["timestamp", "shape_snapshot"]).to_pylist()
+        # Slices written before a dim was added are shorter: the leading dims are shared.
+        width = min(len(r["shape_snapshot"]) for r in rows)
+        shapes = np.array([r["shape_snapshot"][:width] for r in rows], dtype=np.float64)
+        by_time = dict(
+            zip((r["timestamp"] for r in rows), active_slice_mask(shapes).tolist(), strict=True)
+        )
+        return np.array([by_time[s.timestamp] for s in solid.slices], dtype=bool)
+
+    def solid_forecast(self, solid: Solid, pattern_id: str) -> dict[str, Any] | None:
+        """Forecast the next slice of an entity's temporal solid.
+
+        Uses active slices only; returns None with fewer than 3. A last active slice
+        whose window ends after the pattern's recorded data end (``temporal_data_end``)
+        covers only part of its span and is not extrapolated from; staleness is still
+        judged on it. On a calibrated
+        pattern the stored ``is_anomaly`` is the verdict: the forecast reports the
+        slice-norm trend (``predicted_delta_norm`` vs ``last_slice_delta_norm``, both
+        on the per-window slice scale) without a theta verdict. Elsewhere theta over
+        the sliced dims judges the forecast and the base polygon judges the present.
+        """
+        from hypertopos.engine.forecast import (
+            check_stale_forecast,
+            extrapolate_trajectory,
+            forecast_anomaly_status,
+        )
+
+        pattern = self._storage.read_sphere().patterns[pattern_id]
+        mask = self.solid_active_mask(solid, pattern)
+        pos = np.flatnonzero(mask)
+        kept = [solid.slices[i] for i in pos]
+        last_ts = kept[-1].timestamp if kept else None
+        if kept and pattern.temporal_data_end is not None:
+            starts = [_epoch_us(s.timestamp) for s in solid.slices]
+            grid = [s.slice_index for s in solid.slices]
+            if _past_data_end(_epoch_us(pattern.temporal_data_end), starts, grid, int(pos[-1])):
+                kept = kept[:-1]
+        if len(kept) < 3:
             return None
-
-        from hypertopos.engine.forecast import check_stale_forecast, forecast_anomaly_status
-
-        sphere = self._storage.read_sphere()
-        pattern = sphere.patterns[pattern_id]
-        deltas = [s.delta_snapshot for s in solid.slices]
-        # Temporal slices can carry fewer dims than the pattern (dims derived
-        # from the edge table are not sliced). Compare the extrapolated norm
-        # with the threshold of the same dims, not with the full-space one.
-        n_slice_dims = len(deltas[-1])
-        theta_vec = np.asarray(pattern.theta if pattern.theta is not None else [], dtype=np.float64)
-        sliced_subspace = 0 < n_slice_dims < len(theta_vec)
-        theta_forecast = (
-            float(np.linalg.norm(theta_vec[:n_slice_dims]))
-            if sliced_subspace
-            else float(pattern.theta_norm)
-        )
-        af = forecast_anomaly_status(deltas, theta_forecast, horizon=1)
-        current_is_anomaly = (
-            pattern.theta_norm > 0.0 and float(current_delta_norm) >= pattern.theta_norm
-            if current_delta_norm is not None
-            else af.current_is_anomaly
-        )
-        forecast: dict[str, Any] = {
-            "horizon": af.horizon,
-            "predicted_delta_norm": round(af.predicted_delta_norm, 4),
-            "current_delta_norm": (
-                round(float(current_delta_norm), 4) if current_delta_norm is not None else None
-            ),
-            "forecast_is_anomaly": af.forecast_is_anomaly,
-            "current_is_anomaly": bool(current_is_anomaly),
-            "reliability": af.reliability,
-        }
-        if sliced_subspace:
-            forecast["forecast_dims"] = n_slice_dims
-            forecast["forecast_theta_norm"] = round(theta_forecast, 4)
-        last_ts = solid.slices[-1].timestamp
+        deltas = [s.delta_snapshot for s in kept]
+        forecast: dict[str, Any]
+        if _uses_calibrated_score(pattern):
+            traj = extrapolate_trajectory(deltas, horizon=1)
+            forecast = {
+                "horizon": 1,
+                "predicted_delta_norm": round(traj.predicted_delta_norm, 4),
+                "last_slice_delta_norm": round(float(np.linalg.norm(deltas[-1])), 4),
+                "current_is_anomaly": bool(solid.base_polygon.is_anomaly),
+                "reliability": traj.reliability,
+            }
+        else:
+            # Temporal slices can carry fewer dims than the pattern (dims derived
+            # from the edge table are not sliced). Compare the extrapolated norm
+            # with the threshold of the same dims, not with the full-space one.
+            n_slice_dims = len(deltas[-1])
+            theta_vec = np.asarray(
+                pattern.theta if pattern.theta is not None else [], dtype=np.float64
+            )
+            sliced_subspace = 0 < n_slice_dims < len(theta_vec)
+            theta_forecast = (
+                float(np.linalg.norm(theta_vec[:n_slice_dims]))
+                if sliced_subspace
+                else float(pattern.theta_norm)
+            )
+            current_delta_norm = float(solid.base_polygon.delta_norm)
+            af = forecast_anomaly_status(deltas, theta_forecast, horizon=1)
+            forecast = {
+                "horizon": af.horizon,
+                "predicted_delta_norm": round(af.predicted_delta_norm, 4),
+                "current_delta_norm": round(current_delta_norm, 4),
+                "forecast_is_anomaly": af.forecast_is_anomaly,
+                # The present state is the stored verdict (taken against the
+                # row's own group or component θ on such patterns).
+                "current_is_anomaly": bool(solid.base_polygon.is_anomaly),
+                "reliability": af.reliability,
+            }
+            if sliced_subspace:
+                forecast["forecast_dims"] = n_slice_dims
+                forecast["forecast_theta_norm"] = round(theta_forecast, 4)
         if last_ts:
-            forecast = check_stale_forecast(last_ts, forecast)
+            forecast = check_stale_forecast(
+                last_ts, forecast, data_end=self._temporal_data_end(pattern_id)
+            )
         return forecast
+
+    def _temporal_data_end(self, pattern_id: str) -> datetime | None:
+        """End of the population's temporal data, or None when unknown.
+
+        The time of the last event the windows were built from when the build
+        recorded it (``temporal_data_end``); else the end of the latest window.
+        """
+        if pattern_id not in self._temporal_data_end_cache:
+            recorded = self._storage.read_sphere().patterns[pattern_id].temporal_data_end
+            if recorded is not None:
+                self._temporal_data_end_cache[pattern_id] = (
+                    recorded if recorded.tzinfo is not None else recorded.replace(tzinfo=UTC)
+                )
+                return self._temporal_data_end_cache[pattern_id]
+            centroids = self._storage.read_temporal_centroids(pattern_id)
+            ends = [
+                e if e.tzinfo is not None else e.replace(tzinfo=UTC)
+                for e in (c.get("window_end") for c in centroids or [])
+                if e is not None
+            ]
+            self._temporal_data_end_cache[pattern_id] = max(ends) if ends else None
+        return self._temporal_data_end_cache[pattern_id]
 
     def solid_reputation(self, primary_key: str, pattern_id: str) -> dict[str, Any] | None:
         """Compute reputation from entity's temporal history.
@@ -7388,9 +7544,10 @@ class GDSNavigator:
         """
         sphere = self._storage.read_sphere()
         pattern = sphere.patterns[pattern_id]
-        if pattern.pattern_type != "anchor":
+        if pattern.pattern_type != "anchor" or _uses_calibrated_score(pattern):
+            # A calibrated verdict is not θ: a θ-based reputation would contradict it.
             return None
-        theta_norm = float(np.linalg.norm(pattern.theta)) if pattern.theta is not None else 0.0
+        theta_norm = self._row_theta_norm(pattern, primary_key)
         try:
             temporal = self._storage.read_temporal(pattern_id, primary_key)
         except _NAVIGATION_RECOVERABLE_ERRORS:
@@ -7775,7 +7932,7 @@ class GDSNavigator:
         """π9 — Find entities with highest geometric drift (temporal velocity and direction).
 
         Scans anchor pattern population, reads all temporal history in one pass,
-        computes displacement (||delta_last - delta_first||), path length
+        computes displacement (||late - early||), path length
         (Σ ||delta[i+1] - delta[i]||), and direction of drift relative to the
         null centre. Returns top_n ranked by displacement DESC.
 
@@ -7791,18 +7948,25 @@ class GDSNavigator:
         Use filters={"timestamp_from": "2024-01-01", "timestamp_to": "2026-01-01"}
         to restrict to a time window.
 
-        NOTE: displacement, displacement_current, path_length, and TAC are computed
-        over structural dimensions only (pattern.relations), excluding prop_columns.
-        Prop_columns (e.g. fashion_news_frequency) encode property presence as 0/1
-        raw shape values; when a customer acquires a property between the first temporal
-        slice and the current geometry, the resulting delta difference dominates the
-        norm and produces artificially large displacement_current.  Excluding prop_columns
-        keeps all four metrics focused on geometric/behavioural drift.
-        dimension_diffs and dimension_diffs_current still include prop_columns as
-        informational context so agents can see property acquisition separately.
-        ``prop_column_changes`` is filled only when temporal slices carry the
-        property dims; slices written by the builder hold the structural dims
-        only, so on built spheres it is ``{}``.
+        Endpoints are the mean of the first and last third of the entity's active
+        windows. An entity whose first active window follows silent windows of the
+        scanned period first appeared inside that window, so the window covers only
+        part of its span (left-censored): it is left out of every drift metric
+        (``num_slices`` and ``first_timestamp`` count from the next active window)
+        when at least two active windows remain; an entity with only two active
+        windows keeps it. Likewise an entity's last active window that ends after
+        the data end recorded at build (``temporal_data_end``, the time of the last
+        event) holds only part of its span (right-censored) and is left out
+        (``num_slices`` and ``last_timestamp`` stop at the window before) under the
+        same guard, applied after the opening rule; spheres without the recorded
+        data end keep it. The window
+        activity rule itself is the one ``get_solid`` / ``dive_solid`` use. All
+        metrics use the dims the temporal slices follow over time
+        (``temporal_untracked_dims`` lists the others). Slices hold per-window
+        values clipped to the build-time scale; ``saturated_dims`` names dims whose
+        endpoint sits at the scale ceiling, where the reported change is a lower bound.
+        ``reputation`` / ``anomaly_tenure`` are returned only on patterns without the
+        calibrated score.
         """
         import random
 
@@ -7815,36 +7979,30 @@ class GDSNavigator:
                 f"history. Got pattern '{pattern_id}' with type 'event'."
             )
 
+        # dimension_diffs is keyed by the bare dimension name; accept it, the
+        # line id or the display name.
         dim_names_early = [r.line_id for r in pattern.relations]
-        # dimension_diffs is keyed by dim label (display_name when set); accept
-        # the line id or the label and sort on the label.
-        rel_labels = [r.display_name or r.line_id for r in pattern.relations]
+        rel_labels = list(pattern.dim_labels[: len(pattern.relations)])
+        rel_display = [r.display_name or r.line_id for r in pattern.relations]
         rank_dim_index: int | None = None
-        rank_label: str | None = None
         if rank_by_dimension is not None:
-            if rank_by_dimension in dim_names_early:
-                rank_dim_index = dim_names_early.index(rank_by_dimension)
-            elif rank_by_dimension in rel_labels:
-                rank_dim_index = rel_labels.index(rank_by_dimension)
+            for names in (rel_labels, dim_names_early, rel_display):
+                if rank_by_dimension in names:
+                    rank_dim_index = names.index(rank_by_dimension)
+                    break
             else:
                 raise GDSNavigationError(
                     f"rank_by_dimension='{rank_by_dimension}' not found in "
-                    f"structural dimensions: {dim_names_early}"
+                    f"structural dimensions: {rel_labels}"
                 )
-            rank_label = rel_labels[rank_dim_index]
 
         _theta_norm = float(np.linalg.norm(pattern.theta)) if pattern.theta is not None else 0.0
         version = self._resolve_version(pattern_id)
-        geo_table = self._storage.read_geometry(
-            pattern_id, version, columns=["primary_key", "delta"]
-        )
+        geo_table = self._storage.read_geometry(pattern_id, version, columns=["primary_key"])
         if geo_table.num_rows == 0:
             return []
 
-        # Extract base deltas via vectorized matrix build — avoids per-scalar .as_py()
         pk_col = geo_table["primary_key"].to_pylist()
-        delta_matrix_geo = delta_matrix_from_arrow(geo_table)
-        base_deltas: dict[str, np.ndarray] = dict(zip(pk_col, delta_matrix_geo, strict=False))
 
         keys = pk_col
         if sample_size is not None and sample_size < len(keys):
@@ -7895,42 +8053,93 @@ class GDSNavigator:
                 "to upgrade."
             )
 
-        # Pre-sort once by (primary_key, timestamp) so groups are contiguous slices
+        from hypertopos.engine.geometry import GDSEngine as _GE
+        from hypertopos.engine.geometry import (
+            _decomposition_scalars,
+            active_window_rows,
+            slice_deltas,
+        )
+
         sorted_t = temporal_table.sort_by(
             [("primary_key", "ascending"), ("timestamp", "ascending")]
         )
+        width = len(sorted_t["shape_snapshot"][0])
+        shapes = (pc.list_flatten(sorted_t["shape_snapshot"]).to_numpy().reshape(-1, width)).astype(
+            np.float32
+        )
+        pk_arr = sorted_t["primary_key"].to_numpy(zero_copy_only=False)
+        # Cast timestamps to int64 (μs since epoch) — avoids the tz lookup per value
+        ts_us = pc.cast(sorted_t["timestamp"], pa.int64()).to_numpy()
+        starts = np.flatnonzero(np.r_[True, pk_arr[1:] != pk_arr[:-1]])
+        ends = np.r_[starts[1:], len(pk_arr)]
+        # A window without events is no position in behaviour space: drop it so a
+        # busy-then-silent entity does not read as drifting.
+        active = active_window_rows(shapes, starts)
+        deltas = slice_deltas(shapes, pattern)
 
-        # Pre-extract all columns as Python lists — avoids slow per-scalar .as_py()
-        # on timezone-aware timestamps (expensive on Windows without tzdata)
-        t_pk: list[str] = sorted_t["primary_key"].to_pylist()
-        t_shape: list[list[float]] = sorted_t["shape_snapshot"].to_pylist()
-        # Cast timestamps to int64 (μs since epoch) before to_pylist — avoids tz lookup
-        t_ts_us: list[int] = pc.cast(sorted_t["timestamp"], pa.int64()).to_pylist()
+        # Structural dims the slices follow over time; prop columns and dims the
+        # build holds constant across windows stay out of every metric.
+        n_rel = min(len(pattern.relations), width)
+        untracked = set(self.temporal_untracked_dims(pattern_id))
+        tracked_idx = np.array(
+            [i for i in range(n_rel) if dim_names[i] not in untracked], dtype=np.intp
+        )
+        tracked_names = [dim_names[i] for i in tracked_idx]
+        rank_pos: int | None = None
+        if rank_dim_index is not None:
+            if rank_dim_index not in tracked_idx:
+                raise GDSNavigationError(
+                    f"rank_by_dimension='{rank_by_dimension}' is not tracked over time: "
+                    f"temporal slices hold it constant. Tracked: {tracked_names}"
+                )
+            rank_pos = int(np.flatnonzero(tracked_idx == rank_dim_index)[0])
+        if select not in ("top_norm", "diverse"):
+            raise ValueError(f"unknown select mode: {select!r}")
+        sampled = set(keys) if sample_size is not None and sample_size < len(pk_col) else None
+        data_end_us = (
+            _epoch_us(pattern.temporal_data_end) if pattern.temporal_data_end is not None else None
+        )
+        grid_pos = sorted_t["slice_index"].to_numpy() if data_end_us is not None else None
 
-        # Build {pk: (start, end)} index ranges in the pre-sorted list
-        groups_range: dict[str, tuple[int, int]] = {}
-        prev_pk: str | None = None
-        seg_start = 0
-        for i, pk in enumerate(t_pk):
-            if pk != prev_pk:
-                if prev_pk is not None:
-                    groups_range[prev_pk] = (seg_start, i)
-                prev_pk = pk
-                seg_start = i
-        if prev_pk is not None:
-            groups_range[prev_pk] = (seg_start, len(t_pk))
+        # Pass 1: one scalar per entity. Endpoints are the mean of the first and
+        # last third of the active windows, so one degenerate window (a window
+        # clipped at the scale ceiling) does not decide the ranking alone.
+        cand: list[tuple[float, int, np.ndarray, int]] = []
+        for g in range(len(starts)):
+            a, b = int(starts[g]), int(ends[g])
+            if sampled is not None and pk_arr[a] not in sampled:
+                continue
+            idx = np.flatnonzero(active[a:b]) + a
+            if len(idx) >= 3 and idx[0] > a:
+                # Silent windows precede the first active one: the entity first
+                # appeared inside it, so that window covers only part of its span
+                # (left-censored) and stays out of every metric. With two active
+                # windows it is kept: the entity stays rankable, as for π10.
+                idx = idx[1:]
+            if (
+                len(idx) >= 3
+                and data_end_us is not None
+                and grid_pos is not None
+                and _past_data_end(data_end_us, ts_us[a:b], grid_pos[a:b], int(idx[-1]) - a)
+            ):
+                # The last active window ends after the data end: only part of its
+                # span holds data (right-censored), so it stays out the same way.
+                idx = idx[:-1]
+            if len(idx) < 2:
+                continue
+            k = max(1, len(idx) // 3)
+            d = deltas[idx][:, tracked_idx]
+            diff = d[-k:].mean(axis=0) - d[:k].mean(axis=0)
+            score = (
+                abs(float(diff[rank_pos])) if rank_pos is not None else float(np.linalg.norm(diff))
+            )
+            cand.append((score, g, idx, (b - a) - int(active[a:b].sum())))
+        if not cand:
+            return []
+        cand.sort(key=lambda c: c[0], reverse=True)
+        pool = cand[:top_n] if select == "top_norm" else cand[: 10 * top_n]
 
-        # Structural dimension count — prop_columns excluded from all norm calculations
-        # (displacement, displacement_current, path_length, TAC).  See docstring.
-        n_rel = len(pattern.relations)
-
-        from hypertopos.engine.geometry import GDSEngine as _GE
-        from hypertopos.engine.geometry import _decomposition_scalars, slice_deltas
-
-        _compute_rep = _GE.compute_reputation
-
-        # M3 decomposition pre-flight: load oldest+latest calibration epochs once
-        # so the inline inner-loop computation just needs already-loaded shapes.
+        # M3 decomposition pre-flight: load oldest+latest calibration epochs once.
         # Failure here (single epoch, schema mismatch, missing fit, or storage
         # backend without multi-epoch retention) → 3 None additive fields per
         # entry, batch response stays intact.
@@ -7956,138 +8165,92 @@ class GDSNavigator:
             except (GDSError, KeyError, OSError, ValueError):
                 pass
 
+        calibrated = _uses_calibrated_score(pattern)
         results: list[dict[str, Any]] = []
-        active_masks: dict[str, np.ndarray] = {}
-
-        for bk in keys:
-            rng = groups_range.get(bk)
-            if rng is None:
-                continue
-            start, end = rng
-            n = end - start
-            if n < 2:
-                continue
-
-            # Slice pre-extracted lists — no Arrow table creation in the hot loop
-            all_shapes = np.array(t_shape[start:end], dtype=np.float32)  # shape (n, d)
-            # A window without events is no position in behaviour space: drop
-            # it so a busy-then-silent entity does not read as drifting.
-            active = active_slice_mask(all_shapes)
-            n_inactive = int(n - active.sum())
-            if active.sum() < 2:
-                continue
-            active_idx = np.flatnonzero(active)
-            all_shapes = all_shapes[active]
-            n = len(active_idx)
-            active_masks[bk] = active
-            _w = all_shapes.shape[-1]
-            all_deltas = slice_deltas(all_shapes, pattern)
-            delta_first = all_deltas[0]
-            delta_last = all_deltas[-1]
-            diff = delta_last - delta_first
-
-            displacement = float(np.linalg.norm(diff[:n_rel]))
-            # base_delta comes from geometry (full delta_dim incl. aggregations);
-            # delta_first is shape_snapshot width (structural only). Slice
-            # base_delta to match before the diff.
-            base_delta = base_deltas[bk][:_w]
-            diff_current = base_delta - delta_first
-            displacement_current = float(np.linalg.norm(diff_current[:n_rel]))
-
-            step_diffs = np.diff(all_deltas[:, :n_rel], axis=0)  # shape (n-1, n_rel)
-            path_length = float(np.sqrt(np.einsum("ij,ij->i", step_diffs, step_diffs)).sum())
-            ratio = displacement / path_length if path_length > 0 else 0.0
-
-            # Gradient alignment: radially-inward component of the drift vector.
-            # +1 → drift aimed at null centre (normalising),
-            #  0 → tangential (constant radius),
-            # -1 → pure outward drift (deteriorating).
-            _first_norm = float(np.linalg.norm(delta_first[:n_rel]))
-            if displacement > 1e-9 and _first_norm > 1e-9:
-                _gradient_alignment = float(
-                    -np.dot(diff[:n_rel], delta_first[:n_rel]) / (displacement * _first_norm)
-                )
-            else:
-                _gradient_alignment = 0.0
-            if _gradient_alignment > 0.3:
-                _drift_direction = "normalizing"
-            elif _gradient_alignment < -0.3:
-                _drift_direction = "deteriorating"
-            else:
-                _drift_direction = "neutral"
-
-            _rel_deltas = all_deltas[:, :n_rel]
-            delta_norms = np.sqrt(np.einsum("ij,ij->i", _rel_deltas, _rel_deltas))
-            if n >= 3:
-                _mean = float(np.mean(delta_norms))
-                _tac_raw = round(1.0 - float(np.std(delta_norms)) / max(_mean, 1e-4), 4)
-                tac: float | None = max(0.0, min(1.0, _tac_raw))
-            else:
-                tac = None
-
-            rep = _compute_rep(delta_norms, _theta_norm)
-
+        # Per entity: the active windows the forecast extrapolates from (a
+        # censored last window left out, as in solid_forecast), and the start of
+        # the last active window (staleness is judged on it, censored or not).
+        active_masks: dict[str, tuple[np.ndarray, int]] = {}
+        for _score, g, idx, n_inactive in pool:
+            a, b = int(starts[g]), int(ends[g])
+            bk = str(pk_arr[a])
+            used = active[a:b].copy()
+            last_active = a + int(np.flatnonzero(used)[-1])
+            if int(idx[-1]) != last_active:
+                used[last_active - a] = False
+            active_masks[bk] = (used, int(ts_us[last_active]))
+            k = max(1, len(idx) // 3)
+            d = deltas[idx][:, tracked_idx]
+            early, late = d[:k].mean(axis=0), d[-k:].mean(axis=0)
+            diff = late - early
+            displacement = float(np.linalg.norm(diff))
+            steps = np.diff(d, axis=0)
+            path_length = float(np.sqrt(np.einsum("ij,ij->i", steps, steps)).sum())
+            alignment, direction = _drift_direction(early, late)
+            norms = np.sqrt(np.einsum("ij,ij->i", d, d))
+            tac: float | None = None
+            if len(idx) >= 3:
+                tac_raw = round(1.0 - float(np.std(norms)) / max(float(np.mean(norms)), 1e-4), 4)
+                tac = max(0.0, min(1.0, tac_raw))
+            # The build clips per-window values at 1.0: a change ending there is a lower bound.
+            at_ceiling = (shapes[idx[:k]][:, tracked_idx].mean(axis=0) >= 0.999) | (
+                shapes[idx[-k:]][:, tracked_idx].mean(axis=0) >= 0.999
+            )
+            entry: dict[str, Any] = {
+                "primary_key": bk,
+                "displacement": round(displacement, 4),
+                "path_length": round(path_length, 4),
+                "ratio": round(displacement / path_length, 4) if path_length > 0 else 0.0,
+                "gradient_alignment": round(alignment, 4),
+                "drift_direction": direction,
+                "num_slices": len(idx),
+                "num_inactive_slices": n_inactive,
+                "first_timestamp": self._us_to_iso(int(ts_us[idx[0]])),
+                "last_timestamp": self._us_to_iso(int(ts_us[idx[-1]])),
+                "delta_norm_first": round(float(np.linalg.norm(early)), 4),
+                "delta_norm_last": round(float(np.linalg.norm(late)), 4),
+                "tac": tac,
+                "dimension_diffs": {
+                    n: round(float(v), 4) for n, v in zip(tracked_names, diff, strict=True)
+                },
+                "saturated_dims": [tracked_names[j] for j in np.flatnonzero(at_ceiling)],
+            }
+            if not calibrated:
+                # theta decides the verdict only on patterns without the calibrated score
+                rep = _GE.compute_reputation(norms, _theta_norm)
+                entry["reputation"] = rep["reputation"]
+                entry["anomaly_tenure"] = rep["anomaly_tenure"]
             if _decomp_fit_v1 is not None and _decomp_fit_v2 is not None:
                 _intr, _extr, _frac = _decomposition_scalars(
-                    all_shapes[0],
-                    all_shapes[-1],
-                    _decomp_fit_v1,
-                    _decomp_fit_v2,
+                    shapes[idx[0]], shapes[idx[-1]], _decomp_fit_v1, _decomp_fit_v2
                 )
-                _intrinsic_displacement = round(_intr, 4)
-                _extrinsic_displacement = round(_extr, 4)
-                _intrinsic_fraction: float | None = round(_frac, 4)
+                entry["intrinsic_displacement"] = round(_intr, 4)
+                entry["extrinsic_displacement"] = round(_extr, 4)
+                entry["intrinsic_fraction"] = round(_frac, 4)
             else:
-                _intrinsic_displacement = None
-                _extrinsic_displacement = None
-                _intrinsic_fraction = None
+                entry["intrinsic_displacement"] = None
+                entry["extrinsic_displacement"] = None
+                entry["intrinsic_fraction"] = None
+            results.append(entry)
 
-            results.append(
-                {
-                    "primary_key": bk,
-                    "displacement": round(displacement, 4),
-                    "displacement_current": round(displacement_current, 4),
-                    "dimension_diffs_current": {
-                        name: round(float(diff_current[i]), 4)
-                        for i, name in enumerate(dim_names[:n_rel])
-                        if i < len(diff_current)
-                    },
-                    "prop_column_changes": {
-                        name: (abs(float(diff_current[n_rel + j])) > 0.5)
-                        for j, name in enumerate(pattern.prop_columns)
-                        if (n_rel + j) < len(diff_current)
-                    },
-                    "path_length": round(path_length, 4),
-                    "ratio": round(ratio, 4),
-                    "gradient_alignment": round(_gradient_alignment, 4),
-                    "drift_direction": _drift_direction,
-                    "num_slices": n,
-                    "num_inactive_slices": n_inactive,
-                    "first_timestamp": self._us_to_iso(t_ts_us[start + active_idx[0]]),
-                    "last_timestamp": self._us_to_iso(t_ts_us[start + active_idx[-1]]),
-                    "delta_norm_first": round(float(np.linalg.norm(all_deltas[0])), 4),
-                    "delta_norm_last": round(float(np.linalg.norm(all_deltas[-1])), 4),
-                    "tac": tac,
-                    "reputation": rep["reputation"],
-                    "anomaly_tenure": rep["anomaly_tenure"],
-                    "dimension_diffs": {
-                        name: round(float(diff[i]), 4)
-                        for i, name in enumerate(dim_names[:n_rel])
-                        if i < len(diff)
-                    },
-                    "intrinsic_displacement": _intrinsic_displacement,
-                    "extrinsic_displacement": _extrinsic_displacement,
-                    "intrinsic_fraction": _intrinsic_fraction,
-                }
-            )
+        # --- Diverse selection (opt-in): top_n representatives of the pool ---
+        if select == "diverse" and tracked_names:
+            from hypertopos.engine.selection import lazy_greedy_facility_location
 
-        if rank_dim_index is not None:
-            results.sort(
-                key=lambda r: abs(r["dimension_diffs"].get(rank_label, 0)),
-                reverse=True,
+            delta_vectors = np.array(
+                [[r["dimension_diffs"][n] for n in tracked_names] for r in results],
+                dtype=np.float64,
             )
-        else:
-            results.sort(key=lambda r: r["displacement"], reverse=True)
+            selected_idx, representativeness = lazy_greedy_facility_location(
+                delta_vectors,
+                min(top_n, len(results)),
+            )
+            out: list[dict[str, Any]] = []
+            for i, sel in enumerate(selected_idx):
+                row = results[int(sel)]
+                row["representativeness"] = int(representativeness[i])
+                out.append(row)
+            results = out
         results = results[:top_n]
 
         # Add slice_window_days to each entry
@@ -8124,9 +8287,10 @@ class GDSNavigator:
                 except _NAVIGATION_RECOVERABLE_ERRORS:
                     continue
                 deltas_arr = [s.delta_snapshot for s in solid.slices]
-                # Same windows as the drift itself: no extrapolating a dormant tail.
-                mask = active_masks.get(pk)
-                if mask is not None and len(mask) == len(deltas_arr):
+                # Active windows only: no extrapolating a dormant tail or a
+                # censored last window.
+                mask, last_active_us = active_masks[pk]
+                if len(mask) == len(deltas_arr):
                     deltas_arr = [d for d, keep in zip(deltas_arr, mask, strict=True) if keep]
                 if len(deltas_arr) < 3:
                     continue
@@ -8157,33 +8321,11 @@ class GDSNavigator:
                 }
                 from datetime import datetime as _dt2
 
-                last_ts = _dt2.fromisoformat(entry["last_timestamp"])
-                forecast = check_stale_forecast(last_ts, forecast)
+                last_ts = _dt2.fromisoformat(self._us_to_iso(last_active_us))
+                forecast = check_stale_forecast(
+                    last_ts, forecast, data_end=self._temporal_data_end(pattern_id)
+                )
                 entry["drift_forecast"] = forecast
-
-        # --- Diverse selection (opt-in) ---
-        if select not in ("top_norm", "diverse"):
-            raise ValueError(f"unknown select mode: {select!r}")
-        if select == "diverse" and len(results) > 0:
-            from hypertopos.engine.selection import lazy_greedy_facility_location
-
-            dim_keys = list(results[0].get("dimension_diffs", {}).keys())
-            if dim_keys:
-                delta_vectors = np.array(
-                    [[r["dimension_diffs"].get(d, 0.0) for d in dim_keys] for r in results],
-                    dtype=np.float64,
-                )
-                k = min(top_n, len(results))
-                selected_idx, representativeness = lazy_greedy_facility_location(
-                    delta_vectors,
-                    k,
-                )
-                out: list[dict[str, Any]] = []
-                for i, idx in enumerate(selected_idx):
-                    row = dict(results[int(idx)])
-                    row["representativeness"] = int(representativeness[i])
-                    out.append(row)
-                results = out
 
         return results
 
@@ -8389,7 +8531,8 @@ class GDSNavigator:
         to count_geometry_rows scan (O(log n) index reads).
 
         Returns per pattern: pattern_id, pattern_type, total_entities,
-        anomaly_rate, theta_norm, calibration_health, geometry_mode.
+        anomaly_rate (the stored verdict), geometry_mode; ``theta_norm`` and
+        ``calibration_health`` only on patterns flagged by θ.
         """
         sphere = self._storage.read_sphere()
         pattern_ids = [pattern_id] if pattern_id else list(sphere.patterns.keys())
@@ -8400,18 +8543,9 @@ class GDSNavigator:
             theta_norm = round(float(np.linalg.norm(pattern.theta)), 4)
             stats = self._storage.read_geometry_stats(pid, version)
             total = stats["total_entities"] if stats else self._storage.count_geometry_rows(pid)
-            # The anomaly rule anomaly_summary / find_anomalies count by.
-            anomaly_filter = _anomaly_filter(pattern)
-            anomaly_count = (
-                self._storage.count_geometry_rows(pid, filter=anomaly_filter)
-                if anomaly_filter is not None
-                else 0
-            )
-            anomaly_rate = round(anomaly_count / total, 4) if total > 0 else 0.0
-            anomaly_rate_source = (
-                "is_anomaly" if _uses_calibrated_score(pattern) else "delta_norm_scan"
-            )
-            calibration_health = _classify_calibration_health(anomaly_rate, total)
+            # The stored verdict anomaly_summary / find_anomalies count by.
+            anomaly_count = self._storage.count_geometry_rows(pid, filter=_anomaly_filter(pattern))
+            anomaly_rate = round(anomaly_count / total, 4) if total > 0 else None
             modes = self._geometry_modes()
             if (pid, version) not in modes:
                 modes[(pid, version)] = self._detect_geometry_mode(pid, version, total)
@@ -8421,11 +8555,15 @@ class GDSNavigator:
                 "pattern_type": pattern.pattern_type,
                 "total_entities": total,
                 "anomaly_rate": anomaly_rate,
-                "anomaly_rate_source": anomaly_rate_source,
-                "theta_norm": theta_norm,
-                "calibration_health": calibration_health,
-                "geometry_mode": geometry_mode,
             }
+            if not _uses_calibrated_score(pattern):
+                # θ decides the verdict only here; a calibrated rate is fixed by
+                # its budget, so a health band over it says nothing.
+                entry["theta_norm"] = theta_norm
+                entry["calibration_health"] = _classify_calibration_health(
+                    anomaly_rate or 0.0, total
+                )
+            entry["geometry_mode"] = geometry_mode
 
             # dimension_kinds summary — compact view of divergence families
             if pattern.dimension_kinds:
@@ -8449,20 +8587,26 @@ class GDSNavigator:
 
             # theta_sensitivity_summary — compact diagnostic from latest
             # calibration epoch's populated theta_sensitivity field.
-            # Skipped silently for pre-T2 spheres (no field on disk).
-            ts_summary = self._build_theta_sensitivity_summary(pid)
+            # Skipped silently for pre-T2 spheres (no field on disk), and on
+            # calibrated patterns, whose verdict θ does not take.
+            ts_summary = (
+                None
+                if _uses_calibrated_score(pattern)
+                else self._build_theta_sensitivity_summary(pid)
+            )
             if ts_summary is not None:
                 entry["theta_sensitivity_summary"] = ts_summary
 
-            # dim_quality_warnings — dead dims (sigma_diag near zero, z-score
-            # undefined) and sparse dims (median zero with rare nonzero,
-            # gaussian assumption wrong). Both are silent build-time failures
+            # dim_quality_warnings — dead dims (constant values, z-score
+            # meaningless), dims below the sigma floor scale, and sparse dims
+            # (median zero with rare nonzero, gaussian assumption wrong). All
+            # are silent build-time failures
             # of the "trust the space" frame: the dim sits in the delta
             # vector contributing nothing or contributing wrong signal,
             # and the investigator has no way to know without scrolling
             # the calibration log. Surfacing here makes the failure
             # auditable from sphere_overview.
-            warnings = self._compute_dim_quality_warnings(pattern)
+            warnings = self._compute_dim_quality_warnings(pattern, self._flat_score_dims(pattern))
             if warnings:
                 entry["dim_quality_warnings"] = warnings
 
@@ -8470,16 +8614,37 @@ class GDSNavigator:
         return results
 
     @staticmethod
-    def _compute_dim_quality_warnings(pattern: Any) -> list[dict[str, Any]]:
+    def _compute_dim_quality_warnings(
+        pattern: Any,
+        flat_score_dims: frozenset[str] | None = None,
+        dead_idx: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
         """Surface build-time dim-quality issues that silently break z-score
         / delta_norm semantics.
 
-        Five classes flagged:
+        Six classes flagged:
 
-        - **dead_dim**: ``sigma_diag[i] < 1e-10`` — the dim has zero
-          variance across the population, so the z-score `(x - mu) / sigma`
-          is undefined / explodes. The dim contributes nothing meaningful
-          to ``delta_norm`` and silently dilutes any other dim's signal.
+        - **dead_dim**: ``sigma_diag[i]`` at or below the build's sigma floor
+          (``GDSEngine.SIGMA_EPSILON``; the build floors every sigma there, so
+          a stored sigma at the floor means the population spread was no
+          larger) and the values do not vary — the dim is constant, so the
+          z-score `(x - mu) / sigma` is meaningless and contributes nothing to
+          ``delta_norm`` but noise. A score dim of a calibrated pattern is
+          constant when its reference sketch is flat (``flat_score_dims``,
+          what the calibrated score ranks); any other dim when the cached
+          ``dim_percentiles`` min equals max (or nothing is cached). Fires on
+          every pattern and every dim: on a calibrated pattern a dead score dim
+          adds nothing to the verdict, and a dead dim outside ``score_dims``
+          adds nothing to the delta_norm-based tools (clusters, similarity,
+          drift). ``dead_dim_indices`` (the ``dead_dimensions`` of
+          find_clusters / get_centroid_map / contrast_populations) applies the
+          same rule.
+
+        - **below_scale_floor**: ``sigma_diag[i]`` at the floor while the values
+          vary — their spread is smaller than the floor scale, so
+          delta_norm-based tools see almost no change on the dim. Not dead: a
+          calibrated score dim still counts in the verdict (the score ranks the
+          values). The advice is to rescale the column.
 
         - **sparse_dim**: ``dim_percentiles[d]['p50'] == 0`` AND
           ``dim_percentiles[d]['p99'] > 0`` — the dim is mostly-zero with
@@ -8529,12 +8694,26 @@ class GDSNavigator:
           ``dim_label`` is ``<pattern_id>:signed_percentiles`` to
           signal pattern-level rather than dim-level scope.
 
+        On a calibrated pattern (non-empty ``score_dims``) only ``dead_dim``,
+        ``below_scale_floor`` and ``signed_tail_concentration`` are reported. Its verdict ranks each
+        score dim into rank-Gaussian coordinates, so a dim's declared kind and
+        the shape of its z-score never reach it: ``sparse_dim``,
+        ``negative_space`` and ``kind_mismatch`` (all about the kind tag) and
+        ``dominant_dim_mass`` (z-scores at p99 of the declared scale) would
+        describe a scale the verdict does not use, and are not reported.
+
+        Warnings name their dimension under ``dim_label`` (this audit's own
+        shape); the evidence fields of verdicts name it ``dim``.
+
         All warnings are computed from cached pattern state
         (``sigma_diag``, ``dim_percentiles``, ``mu``,
         ``dimension_kinds``,
         ``label_aware_calibration``, ``signed_percentiles``,
-        ``label_aware_n_pos``) — sub-millisecond, no storage scan.
+        ``label_aware_n_pos``) plus ``flat_score_dims``, which the caller reads
+        from the stored score reference — sub-millisecond, no storage scan.
         """
+
+        from hypertopos.engine.geometry import GDSEngine
 
         def _build_raw_dim_name_to_index(pattern: Any) -> dict[str, int]:
             """Map dim_percentiles raw keys (column / line_id-without-_d_
@@ -8603,9 +8782,9 @@ class GDSNavigator:
                     # length mismatch — exclude from tail-mass computation.
                     continue
                 sigma_i = float(sigma_arr[i])
-                if sigma_i < 1e-10:
-                    # Dead dim — already surfaced by the dead_dim
-                    # auditor; including it would divide-by-zero.
+                if np.float32(sigma_i) <= np.float32(GDSEngine.SIGMA_EPSILON):
+                    # Already surfaced by the dead_dim / below_scale_floor
+                    # auditor; its floored sigma would blow up the z-score.
                     continue
                 mu_i = float(mu_arr[i])
                 p99 = float(stats.get("p99", 0))
@@ -8715,32 +8894,127 @@ class GDSNavigator:
 
         warnings: list[dict[str, Any]] = []
         labels = pattern.dim_labels if pattern.dim_labels else []
+        raw_to_idx = _build_raw_dim_name_to_index(pattern)
+        # A calibrated pattern ranks each score dim (rank-Gaussian coordinates), so
+        # kind tags and the z-score shape of a dim never reach its verdict, and only
+        # its score dims do.
+        calibrated = _uses_calibrated_score(pattern)
+        score_idx = {raw_to_idx[d] for d in pattern.score_dims or () if d in raw_to_idx}
 
-        # Dead dims — indexed against dim_labels via sigma_diag position.
-        # Threshold chosen well below float32 noise floor (~1.19e-7) so
-        # sigma values that survive at 1e-10 or above are genuine
-        # population spread, not numerical noise. Strict `<` (not `<=`)
-        # is intentional: 1e-10 itself is on the boundary and we
-        # prefer one false negative over one false positive on a
-        # numerically-defined dim.
+        # Dims at the sigma floor — indexed against dim_labels via sigma_diag
+        # position. The build floors sigma_diag at SIGMA_EPSILON, so a stored
+        # sigma at the floor (float32 rounds it just below) means the population
+        # spread was no larger. Constant values make the dim dead; varying ones
+        # only sit below the floor scale. A score dim is judged on its reference
+        # sketch (what the calibrated score ranks), any other on the cached
+        # min / max; without them it counts as constant.
         sigma_diag = getattr(pattern, "sigma_diag", None)
+        cached_pct = getattr(pattern, "dim_percentiles", None) or {}
+        idx_to_raw: dict[int, list[str]] = {}
+        for raw, j in raw_to_idx.items():
+            idx_to_raw.setdefault(j, []).append(raw)
+        # Property columns are 0/1 presence flags floored at their own, higher
+        # scale: at that floor a flag is dead only when every row has it or none
+        # does; a rare flag sits there by design (the floor caps its delta).
+        # Positional (storage layout: relations, event dims, edge dims, props):
+        # a property named like a relation must not take the relation's slot.
+        prop_start = (
+            len(pattern.relations)
+            + len(getattr(pattern, "event_dimensions", None) or [])
+            + len(getattr(pattern, "edge_dim_names", None) or [])
+        )
+        prop_idx = {
+            prop_start + j for j in range(len(getattr(pattern, "prop_columns", None) or []))
+        }
+        mu = getattr(pattern, "mu", None)
+        mu_arr = np.asarray(mu if mu is not None else [], dtype=np.float32)
         if sigma_diag is not None:
-            sigma_arr = np.asarray(sigma_diag, dtype=np.float64)
+            sigma_arr = np.asarray(sigma_diag, dtype=np.float32)
+            floor = np.float32(GDSEngine.SIGMA_EPSILON)
+            from hypertopos.builder._stats import SIGMA_EPS_PROP
+
+            prop_floor = np.float32(SIGMA_EPS_PROP)
             for i, s in enumerate(sigma_arr):
-                if s < 1e-10:
+                prop_dead = (
+                    i in prop_idx
+                    and s <= prop_floor
+                    and i < len(mu_arr)
+                    and mu_arr[i] in (0.0, 1.0)
+                )
+                if i in prop_idx and not prop_dead:
+                    continue
+                if s <= floor or prop_dead:
                     label = labels[i] if i < len(labels) else f"dim_{i}"
+                    keys = [*idx_to_raw.get(i, []), label]
+                    if calibrated and i in score_idx and flat_score_dims is not None:
+                        constant = any(k in flat_score_dims for k in keys)
+                    else:
+                        pct = next((cached_pct[k] for k in keys if k in cached_pct), None)
+                        constant = pct is None or "min" not in pct or pct.get("max") == pct["min"]
+                    if not constant and not prop_dead:
+                        warnings.append(
+                            {
+                                "type": "below_scale_floor",
+                                "dim_label": label,
+                                "reason": (
+                                    f"sigma_diag = {float(s):.2e} (at the scale floor "
+                                    f"{GDSEngine.SIGMA_EPSILON:g}) while the values vary: "
+                                    "their spread is smaller than the floor"
+                                ),
+                                "advice": (
+                                    (
+                                        "The calibrated score ranks the values, so the "
+                                        "verdict still uses this dim; "
+                                    )
+                                    if calibrated and i in score_idx
+                                    else ("Not a score dim, so the verdict ignores it; ")
+                                    if calibrated
+                                    else ""
+                                )
+                                + (
+                                    "delta_norm-based tools (drift, similarity, clusters, "
+                                    "delta_norm) see almost no change on it. Rescale the "
+                                    "column (e.g. log or a unit change) so its spread "
+                                    "clears the floor."
+                                ),
+                            }
+                        )
+                        continue
+                    if dead_idx is not None:
+                        dead_idx.append(i)
                     warnings.append(
                         {
                             "type": "dead_dim",
                             "dim_label": label,
                             "reason": (
-                                f"sigma_diag = {float(s):.2e} (below 1e-10 — "
-                                f"zero variance across population)"
+                                f"property flag on {'every' if mu_arr[i] == 1.0 else 'no'} "
+                                "row: the values do not vary across the population"
+                            )
+                            if prop_dead
+                            else (
+                                f"sigma_diag = {float(s):.2e} (at or below the "
+                                f"scale floor {GDSEngine.SIGMA_EPSILON:g}) and the "
+                                "values do not vary across the population"
                             ),
                             "advice": (
-                                "z-score is undefined / explodes; this dim "
-                                "contributes nothing meaningful to delta_norm "
-                                "and silently dilutes other dims' signal. "
+                                (
+                                    "A constant score dim ranks every entity the "
+                                    "same and adds nothing to the score. "
+                                )
+                                if calibrated and i in score_idx
+                                else (
+                                    "Not a score dim, so the verdict ignores it; "
+                                    "it adds nothing to delta_norm-based tools "
+                                    "(clusters, similarity, drift). "
+                                )
+                                if calibrated
+                                else (
+                                    "z-score is undefined / explodes; this dim "
+                                    "contributes nothing meaningful to delta_norm "
+                                    "and silently dilutes other dims' signal. "
+                                )
+                            )
+                            + (
                                 "Drop the dim from the pattern, or investigate "
                                 "the data source for missing values / "
                                 "constant column."
@@ -8752,6 +9026,8 @@ class GDSNavigator:
         # `dim_percentiles` holds {dim_name: {p25, p50, p75, p99, max}}.
         dim_percentiles = getattr(pattern, "dim_percentiles", None) or {}
         for dim_name, stats in dim_percentiles.items():
+            if calibrated or dim_name not in raw_to_idx:
+                continue
             p50 = stats.get("p50", 0)
             p99 = stats.get("p99", 0)
             if p50 == 0 and p99 > 0:
@@ -8788,6 +9064,12 @@ class GDSNavigator:
         # silently dropping the warning (the keying-mismatch bug in the
         # first cut of this code was invisible for an hour exactly
         # because a blanket except swallowed the KeyError).
+        if calibrated:
+            signed_tail = GDSNavigator._compute_signed_tail_concentration_warning(pattern)
+            if signed_tail is not None:
+                warnings.append(signed_tail)
+            return warnings
+
         dom_warning = _compute_dominant_dim_mass_warning(pattern)
         if dom_warning is not None:
             warnings.append(dom_warning)
@@ -9059,7 +9341,11 @@ class GDSNavigator:
             "stable_band_to": derived["stable_band"]["to"],
             "stable_band_length": derived["stable_band_length"],
             "n_cliffs": derived["n_cliffs"],
-            "theta_at_p95": (round(float(p95["theta_mean"]), 4) if p95 else None),
+            "theta_at_p95": (
+                round(float(p95["theta_mean"]), 4)
+                if p95 and p95["theta_mean"] is not None
+                else None
+            ),
         }
 
     def temporal_quality_summary(
@@ -9086,7 +9372,8 @@ class GDSNavigator:
         sphere = self._storage.read_sphere()
         pattern = sphere.patterns[pattern_id]
 
-        if pattern.pattern_type == "event":
+        if pattern.pattern_type == "event" or _uses_calibrated_score(pattern):
+            # Persistence is measured against θ, which a calibrated verdict does not use.
             return None
 
         theta_norm = float(np.linalg.norm(pattern.theta))
@@ -9352,8 +9639,9 @@ class GDSNavigator:
 
         for event_pid, anchor_pid, _anchor_line, anchor_idx in pairs:
             anchor_pat = sphere.patterns[anchor_pid]
+            calibrated = _uses_calibrated_score(anchor_pat)
             theta_norm = round(float(np.linalg.norm(anchor_pat.theta)), 4)
-            if theta_norm <= 0:
+            if theta_norm <= 0 and not calibrated:
                 continue
 
             try:
@@ -9408,26 +9696,34 @@ class GDSNavigator:
                     anchor_pid,
                     anchor_version,
                     point_keys=high_rate_keys,
-                    columns=["primary_key", "delta_norm", "is_anomaly"],
+                    columns=["primary_key", "delta_norm", "is_anomaly", "conformal_p"],
                 )
             except (FileNotFoundError, OSError, KeyError):
                 continue
 
             for i in range(geo_table.num_rows):
                 pk = geo_table["primary_key"][i].as_py()
-                delta_norm = float(geo_table["delta_norm"][i].as_py())
                 is_anomaly = bool(geo_table["is_anomaly"][i].as_py())
                 if is_anomaly:
                     continue
                 rate = high_rate.get(pk, 0.0)
+                # The evidence the anchor verdict was taken on: p on a
+                # calibrated pattern, delta_norm against θ otherwise.
+                evidence: dict[str, Any] = (
+                    {"conformal_p": geo_table["conformal_p"][i].as_py()}
+                    if calibrated
+                    else {
+                        "delta_norm": round(float(geo_table["delta_norm"][i].as_py()), 4),
+                        "theta_norm": theta_norm,
+                    }
+                )
                 alerts.append(
                     {
                         "pattern_id": anchor_pid,
                         "event_pattern_id": event_pid,
                         "entity_key": pk,
                         "event_anomaly_rate": rate,
-                        "delta_norm": round(delta_norm, 4),
-                        "theta_norm": theta_norm,
+                        **evidence,
                         "alert": (
                             f"high event anomaly rate ({int(rate * 100)}%) but normal static"
                             " geometry — investigate temporal"
@@ -9515,16 +9811,18 @@ class GDSNavigator:
                 "cached": True,
             }
 
-        shift = float(np.linalg.norm((c_b - c_a)[:n_rel]))
+        untracked = set(self.temporal_untracked_dims(pattern_id))
+        keep = [i for i in range(n_rel) if i >= len(dim_names) or dim_names[i] not in untracked]
+        shift = float(np.linalg.norm((c_b - c_a)[keep]))
         dim_diffs = sorted(
             [
                 {
-                    "dimension": (dim_names[i] if i < len(dim_names) else f"dim_{i}"),
+                    "dimension": dim_names[i] if i < len(dim_names) else f"dim_{i}",
                     "mean_a": round(float(c_a[i]), 6),
                     "mean_b": round(float(c_b[i]), 6),
                     "diff": round(float(c_b[i] - c_a[i]), 6),
                 }
-                for i in range(n_rel)
+                for i in keep
             ],
             key=lambda x: abs(cast(float, x["diff"])),
             reverse=True,
@@ -9543,6 +9841,7 @@ class GDSNavigator:
             },
             "centroid_shift": round(shift, 6),
             "top_changed_dimensions": dim_diffs[:5],
+            "untracked_dims": sorted(untracked, key=dim_names.index),
             "interpretation": (
                 "significant drift" if shift > 0.5 else "minor shift" if shift > 0.05 else "stable"
             ),
@@ -9634,7 +9933,9 @@ class GDSNavigator:
             }
 
         n_rel = len(pattern.relations)
-        shift = float(np.linalg.norm((c_b - c_a)[:n_rel]))
+        untracked = set(self.temporal_untracked_dims(pattern_id))
+        keep = [i for i in range(n_rel) if i >= len(dim_names) or dim_names[i] not in untracked]
+        shift = float(np.linalg.norm((c_b - c_a)[keep]))
         dim_diffs = sorted(
             [
                 {
@@ -9643,7 +9944,7 @@ class GDSNavigator:
                     "mean_b": round(float(c_b[i]), 6),
                     "diff": round(float(c_b[i] - c_a[i]), 6),
                 }
-                for i in range(n_rel)
+                for i in keep
             ],
             key=lambda x: abs(cast(float, x["diff"])),
             reverse=True,
@@ -9662,6 +9963,7 @@ class GDSNavigator:
             },
             "centroid_shift": round(shift, 6),
             "top_changed_dimensions": dim_diffs[:5],
+            "untracked_dims": sorted(untracked, key=dim_names.index),
             "interpretation": (
                 "significant drift" if shift > 0.5 else "minor shift" if shift > 0.05 else "stable"
             ),
@@ -9794,7 +10096,7 @@ class GDSNavigator:
 
         # ── 4. High anomaly rate — the rule find_anomalies counts by
         anomaly_count = self._storage.count_geometry_rows(
-            pattern_id, filter=_anomaly_filter(pattern) or "is_anomaly = true"
+            pattern_id, filter=_anomaly_filter(pattern)
         )
         anomaly_rate = anomaly_count / total
         if anomaly_rate > 0.3:
@@ -10050,12 +10352,15 @@ class GDSNavigator:
         n_rel = len(pattern.relations)
         dim_names = pattern.dim_labels or [r.line_id for r in pattern.relations]
 
+        untracked = set(self.temporal_untracked_dims(pattern_id))
+        keep = [j for j in range(n_rel) if j >= len(dim_names) or dim_names[j] not in untracked]
+
         shifts: list[tuple[datetime, float, np.ndarray, int]] = []
         for i in range(1, len(filtered)):
             c_prev = np.array(filtered[i - 1]["centroid"][:n_rel], dtype=np.float64)
             c_curr = np.array(filtered[i]["centroid"][:n_rel], dtype=np.float64)
             diff = c_curr - c_prev
-            mag = float(np.linalg.norm(diff))
+            mag = float(np.linalg.norm(diff[keep]))
             shifts.append((filtered[i]["window_start"], mag, diff, i))
 
         if not shifts:
@@ -10079,7 +10384,7 @@ class GDSNavigator:
                         "dimension": dim_names[j] if j < len(dim_names) else f"dim_{j}",
                         "diff": round(float(diff[j]), 6),
                     }
-                    for j in range(n_rel)
+                    for j in keep
                 ],
                 key=lambda d: abs(cast(float, d["diff"])),
                 reverse=True,
@@ -10225,8 +10530,10 @@ class GDSNavigator:
             msg = f"only {n_b} non-empty time bucket(s) — need at least 2 to compute shifts"
             return [{"warning": msg}]
 
+        untracked = set(self.temporal_untracked_dims(pattern_id))
+        keep = [j for j in range(n_rel) if j >= len(dim_names) or dim_names[j] not in untracked]
         shifts = [
-            float(np.linalg.norm(bucket_centroids[i + 1] - bucket_centroids[i]))
+            float(np.linalg.norm((bucket_centroids[i + 1] - bucket_centroids[i])[keep]))
             for i in range(len(bucket_centroids) - 1)
         ]
         mean_shift = float(np.mean(shifts))
@@ -10247,7 +10554,7 @@ class GDSNavigator:
                         "dimension": dim_names[j] if j < len(dim_names) else f"dim_{j}",
                         "diff": round(float(diff_vec[j]), 6),
                     }
-                    for j in range(n_rel)
+                    for j in keep
                 ],
                 key=lambda x: abs(cast(float, x["diff"])),
                 reverse=True,
@@ -10575,6 +10882,9 @@ class GDSNavigator:
             version = self._manifest.pattern_version(pid)
             if version is None:
                 continue
+            # Calibration checks read the pattern and its rows, not the stats cache.
+            all_alerts.extend(self._check_calibration_staleness(pid))
+            all_alerts.extend(self._check_stale_vector_index(pid))
             current_stats = self._storage.read_geometry_stats(pid, version)
             if current_stats is None:
                 continue
@@ -10584,8 +10894,6 @@ class GDSNavigator:
             all_alerts.extend(self._check_population_size_shock(pid, current_stats, prev_stats))
             all_alerts.extend(self._check_data_quality(pid, current_stats))
             all_alerts.extend(self._check_regime_changepoint(pid, current_stats))
-            all_alerts.extend(self._check_calibration_staleness(pid))
-            all_alerts.extend(self._check_stale_vector_index(pid))
 
         severity_order = {"HIGH": 0, "MEDIUM": 1}
         all_alerts.sort(key=lambda a: severity_order.get(a["severity"], 2))
@@ -11140,6 +11448,132 @@ class GDSNavigator:
             )
         return alerts
 
+    def calibration_state(self, pattern_id: str) -> dict[str, Any]:
+        """The calibration contract of a pattern's verdicts.
+
+        ``{status, guarantee, scope, n_ref, calibrated_at}``, plus ``reason``
+        (``too_few_rows``) when ``untested``; the values are those of
+        :mod:`hypertopos.engine.verdict`.
+
+        ``status``: ``drift`` when rows written since the calibration no longer
+        follow its population (the ``check_alerts`` drift checks), else
+        ``stale`` when the calibration is older than its age limit, else
+        ``untested`` when rows were written since the calibration but too few
+        for the drift checks, else ``ok`` (tested and not rejected, or every row
+        is in the calibration population).
+        ``guarantee``: ``marginal`` on a calibrated pattern (each row is flagged
+        with probability at most the budget while the population does not
+        move; not a cap on a batch); ``none`` on a pattern flagged by θ, under
+        ``drift``, and once rows were written after a reference calibrated in
+        sample (it over-flags them).
+        ``scope``: ``group`` when each group or mixture component has its own
+        reference or θ, else ``global``. ``n_ref``: rows in the reference (the
+        smallest group's or component's when per group; the population size
+        under a single θ). ``calibrated_at``: when the reference (or θ) was
+        last fitted, ISO 8601.
+        """
+        pattern = self._storage.read_sphere().patterns.get(pattern_id)
+        if pattern is None:
+            raise GDSNavigationError(f"Pattern '{pattern_id}' not found")
+        key = (
+            pattern_id,
+            self._manifest.pattern_versions.get(pattern_id),
+            getattr(pattern, "last_calibrated_at", None),
+            pattern.computed_at,
+            bool(getattr(pattern, "score_dims", None)),
+            datetime.now(UTC).date(),
+        )
+        cached = self._calibration_state_cache.get(key)
+        if cached is not None:
+            return dict(cached)
+        kinds = {a["check_type"] for a in self._check_calibration_staleness(pattern_id)}
+        calibrated = _uses_calibrated_score(pattern)
+        coverage = self._calibration_coverage(pattern_id)
+        if kinds & {"alarm_rate_drift", "population_drift", "calibration_drift"}:
+            status = "drift"
+        elif "calibration_age" in kinds:
+            status = "stale"
+        elif calibrated and 0 < coverage["n_new"] < ALARM_RATE_MIN_ROWS:
+            status = "untested"
+        else:
+            status = "ok"
+        holds = (
+            calibrated and status != "drift" and not (coverage["pre_oof"] and coverage["n_new"] > 0)
+        )
+        per_group = False
+        if not calibrated:
+            if pattern.group_stats:
+                # Each row is judged against its own group's θ.
+                per_group = True
+                n_ref = min(int(g.population_size) for g in pattern.group_stats.values())
+            elif pattern.gmm_components:
+                # Each row is judged against the θ of the component it was flagged in.
+                per_group = True
+                n_ref = min(int(c.population_size) for c in pattern.gmm_components)
+            else:
+                n_ref = int(pattern.population_size)
+        elif pattern.score_per_group:
+            grouped = self._storage.read_grouped_reference(pattern_id)
+            refs = list(grouped.groups.values()) or [grouped.population]
+            per_group = bool(grouped.groups)
+            n_ref = min(int(r.n_fitted) for r in refs)
+        else:
+            n_ref = int(self._storage.read_reference(pattern_id).n_fitted)
+        epoch = getattr(pattern, "last_calibrated_at", None) or pattern.computed_at
+        state: dict[str, Any] = {
+            "status": status,
+            "guarantee": "marginal" if holds else "none",
+            "scope": "group" if per_group else "global",
+            "n_ref": n_ref,
+            "calibrated_at": epoch.isoformat() if epoch is not None else None,
+        }
+        if status == "untested":
+            state["reason"] = "too_few_rows"
+        self._calibration_state_cache[key] = state
+        return dict(state)
+
+    def _calibration_coverage(self, pattern_id: str) -> dict[str, Any]:
+        """Rows written since a calibrated pattern's calibration, and whether its
+        reference was calibrated in sample (built before out-of-fold calibration).
+
+        ``{"n_new": int, "pre_oof": bool}``; ``n_new`` is 0 on a θ pattern, a
+        per-group reference (ingest refuses those) or when nothing was written.
+        """
+        none = {"n_new": 0, "pre_oof": False}
+        pattern = self._storage.read_sphere().patterns.get(pattern_id)
+        calibrated = getattr(pattern, "last_calibrated_at", None)
+        if pattern is None or not _uses_calibrated_score(pattern) or calibrated is None:
+            return none
+        if pattern.score_per_group:
+            return none
+        if calibrated.tzinfo is not None:
+            calibrated = calibrated.astimezone(UTC).replace(tzinfo=None)
+        computed = pattern.computed_at
+        if computed.tzinfo is not None:
+            computed = computed.astimezone(UTC).replace(tzinfo=None)
+        version = self._manifest.pattern_versions.get(pattern_id)
+        if computed <= calibrated or version is None:
+            return none
+        geo = self._storage.read_geometry(
+            pattern_id,
+            version,
+            columns=["updated_at"],
+            filter=f"updated_at > TIMESTAMP '{calibrated.isoformat(sep=' ')}'",
+        )
+        updated = geo["updated_at"]
+        if pa.types.is_timestamp(updated.type) and updated.type.tz is not None:
+            updated = pc.cast(updated, pa.timestamp(updated.type.unit))
+        n_new = int(
+            pc.sum(
+                pc.fill_null(pc.greater(updated, pa.scalar(calibrated, updated.type)), False)
+            ).as_py()
+            or 0
+        )
+        return {
+            "n_new": n_new,
+            "pre_oof": _reference_in_sample(self._storage.read_reference(pattern_id)),
+        }
+
     def _check_calibration_age(self, pattern_id: str) -> list[dict[str, Any]]:
         """Alert when the pattern's calibration is older than ``CALIBRATION_MAX_AGE_DAYS``.
 
@@ -11223,16 +11657,12 @@ class GDSNavigator:
         flagged = int(pc.sum(pc.fill_null(geo["is_anomaly"], False)).as_py() or 0)
         budget = 1.0 - float(pattern.anomaly_percentile) / 100.0
         from hypertopos.engine import drift_stats as ds
-        from hypertopos.engine import robust
 
         ref = self._storage.read_reference(pattern_id)
         n_ref = int(ref.n_fitted)
         # Built before out-of-fold calibration: its new rows were calibrated in
         # sample and over-flag, so neither the budget nor their p-values hold.
-        in_sample = (
-            ref.mahal_sorted_oof is None
-            and 2 * robust.OOF_FOLDS <= n_ref <= robust.OOF_MAX_ROWS_PER_DIM * len(ref.dims)
-        )
+        in_sample = _reference_in_sample(ref)
         p_flag_count = (
             None
             if in_sample
@@ -11596,7 +12026,10 @@ class GDSNavigator:
     ) -> dict[str, Any]:
         """Compose anomaly p-values across patterns via Wilson harmonic-mean p.
 
-        Uses conformal_p from each pattern's cross_pattern_profile signal.
+        Uses conformal_p from each calibrated pattern's cross_pattern_profile
+        signal. A pattern flagged by θ has no p-value its verdict was decided
+        on: it is listed in ``per_pattern`` with ``excluded: "flagged_by_theta"``
+        and left out of the combination.
         Replaces the prior Fisher combination — HMP is robust to positive
         dependence between detectors (Wilson 2019), which is the AML regime
         where multiple detectors fire on the same entity.
@@ -11614,6 +12047,12 @@ class GDSNavigator:
                     "conformal_p": cp,
                     "is_anomaly": signal.get("is_anomaly", False),
                     "delta_norm": signal.get("delta_norm"),
+                }
+            elif "is_anomaly" in signal and cp is None:
+                per_pattern[pat_id] = {
+                    "is_anomaly": signal["is_anomaly"],
+                    "delta_norm": signal.get("delta_norm"),
+                    "excluded": "flagged_by_theta",
                 }
         if not p_values:
             return {
@@ -11646,8 +12085,6 @@ class GDSNavigator:
                 break
         if include_reliability_flags and home_pattern_id:
             try:
-                from hypertopos.engine.geometry import compute_reliability_flags
-
                 sphere = self._storage.read_sphere()
                 home_pat = sphere.patterns.get(home_pattern_id)
                 home_poly = self._engine.build_polygon(
@@ -11656,11 +12093,9 @@ class GDSNavigator:
                     self._manifest,
                 )
                 if home_pat is not None and home_poly is not None:
-                    result["reliability_flags"] = compute_reliability_flags(
-                        home_poly.delta,
-                        pattern=home_pat,
-                        anomaly_confidence=home_poly.anomaly_confidence,
-                    )
+                    flags = self._reliability_flags_of(home_poly, pattern=home_pat)
+                    if flags is not None:
+                        result["reliability_flags"] = flags
             except _NAVIGATION_RECOVERABLE_ERRORS:
                 pass
         return result
@@ -11740,7 +12175,7 @@ class GDSNavigator:
         pattern_id: str,
         *,
         detectors: tuple[str, ...] = (
-            "delta_norm",
+            "pattern_score",
             "neighbor_contamination",
             "segment_shift",
             "density_gap",
@@ -11757,7 +12192,9 @@ class GDSNavigator:
         and returns the ranked list ascending by HMP. The default detector
         set spans the five orthogonal anomaly axes:
 
-            * ``delta_norm`` — the pattern's own anomaly p-value (``conformal_p``)
+            * ``pattern_score`` — the pattern's own evidence as a p-value: the
+              stored ``conformal_p`` on a calibrated pattern, the in-sample
+              tail rank of ``delta_norm`` on a pattern flagged by θ
             * ``neighbor_contamination`` — graph-neighbour anomaly density
             * ``segment_shift`` — categorical-segment anomaly rate shift
             * ``trajectory_continuous`` — DTW distance vs median trajectory; opt-in
@@ -11773,7 +12210,7 @@ class GDSNavigator:
         entity in the call — and a family detector silent for an entity
         counts as no evidence (p = 1), so missing coverage neither rewards
         nor penalises it. Each p is floored at the population's resolution
-        1/(N+1). ``delta_norm`` is the always-available primary path.
+        1/(N+1). ``pattern_score`` is the always-available primary path.
 
         Args:
             pattern_id: Pattern to score.
@@ -11781,7 +12218,7 @@ class GDSNavigator:
             weights: Per-detector weight; defaults to uniform across the
                 detectors that produced a p-value for the given entity.
             sample_size: Cap on geometry rows used per detector
-                (delta_norm always honors this cap).
+                (pattern_score always honors this cap).
             top_n: Maximum entries returned in the ranked list.
             include_keys: entities always scored, added to the random
                 sample when it missed them.
@@ -11796,6 +12233,11 @@ class GDSNavigator:
             detector_p_value_anomaly,
         )
 
+        if "delta_norm" in detectors or "delta_norm" in (weights or {}):
+            raise ValueError(
+                "detector 'delta_norm' is named 'pattern_score': the pattern's own "
+                "evidence as a p-value, whichever rule flags the pattern"
+            )
         version = self._resolve_version(pattern_id)
         sphere = self._storage.read_sphere()
         pattern = sphere.patterns.get(pattern_id)
@@ -11844,8 +12286,8 @@ class GDSNavigator:
         # Pre-compute per-entity p-values for each enabled detector.
         per_detector_ps: dict[str, dict[str, float]] = {}
 
-        if "delta_norm" in detectors:
-            per_detector_ps["delta_norm"] = detector_p_value_anomaly(geo, primary_keys)
+        if "pattern_score" in detectors:
+            per_detector_ps["pattern_score"] = detector_p_value_anomaly(geo, primary_keys)
 
         if "neighbor_contamination" in detectors:
             per_detector_ps["neighbor_contamination"] = self._collect_neighbor_contamination_p(
@@ -11928,15 +12370,20 @@ class GDSNavigator:
         # don't carry a ``delta`` column simply skip the attachment, no
         # call abort.
         if combined:
-            from hypertopos.engine.geometry import compute_reliability_flags
+            from types import SimpleNamespace
 
             top_keys = {entry["primary_key"] for entry in combined}
+            columns = (
+                ["primary_key", "score_delta", "score_group"]
+                if _uses_calibrated_score(pattern)
+                else ["primary_key", "delta", "anomaly_confidence"]
+            )
             delta_rows = None
             try:
                 delta_rows = self._storage.read_geometry(
                     pattern_id,
                     version,
-                    columns=["primary_key", "delta", "anomaly_confidence"],
+                    columns=columns,
                     point_keys=list(top_keys),
                 )
             except (TypeError, KeyError, *_NAVIGATION_RECOVERABLE_ERRORS):
@@ -11944,34 +12391,60 @@ class GDSNavigator:
             if (
                 delta_rows is not None
                 and delta_rows.num_rows > 0
-                and "delta" in delta_rows.schema.names
+                and columns[1] in delta_rows.schema.names
             ):
-                pk_col = delta_rows["primary_key"].to_pylist()
-                d_col = delta_rows["delta"].to_pylist()
-                conf_col = (
-                    delta_rows["anomaly_confidence"].to_pylist()
-                    if "anomaly_confidence" in delta_rows.schema.names
-                    else [None] * len(pk_col)
-                )
-                by_key = {pk: (d, c) for pk, d, c in zip(pk_col, d_col, conf_col, strict=True)}
-                for entry in combined:
-                    pair = by_key.get(entry["primary_key"])
-                    if pair is None or pair[0] is None:
-                        continue
-                    d, c = pair
-                    entry["reliability_flags"] = compute_reliability_flags(
-                        d,
-                        pattern=pattern,
-                        anomaly_confidence=c,
+                names = delta_rows.schema.names
+                n = delta_rows.num_rows
+                cols = {c: delta_rows[c].to_pylist() if c in names else [None] * n for c in columns}
+                by_key = {
+                    pk: SimpleNamespace(
+                        delta=cols.get("delta", [None] * n)[i],
+                        anomaly_confidence=cols.get("anomaly_confidence", [None] * n)[i],
+                        score_delta=cols.get("score_delta", [None] * n)[i],
+                        score_group=cols.get("score_group", [None] * n)[i],
                     )
+                    for i, pk in enumerate(cols["primary_key"])
+                }
+                scored = [
+                    (entry, poly)
+                    for entry in combined
+                    if (poly := by_key.get(entry["primary_key"])) is not None
+                    and (poly.delta is not None or poly.score_delta is not None)
+                ]
+                # One call for the whole list: the score reference is read once.
+                self._attach_reliability_flags([poly for _, poly in scored], pattern=pattern)
+                for entry, poly in scored:
+                    flags = getattr(poly, "reliability_flags", None)
+                    if flags is not None:
+                        entry["reliability_flags"] = flags
         return combined
+
+    def _stored_anomaly_flags(self, pattern_id: str, keys: list[str]) -> dict[str, bool]:
+        """The stored ``is_anomaly`` flag of each of ``keys`` (absent keys: not flagged)."""
+        if not keys:
+            return {}
+        geo = self._storage.read_geometry(
+            pattern_id,
+            self._resolve_version(pattern_id),
+            columns=["primary_key", "is_anomaly"],
+        )
+        key_type = geo["primary_key"].type
+        wanted = pc.is_in(geo["primary_key"], value_set=pa.array(keys, type=key_type))
+        geo = geo.filter(wanted)
+        return dict(
+            zip(
+                geo["primary_key"].to_pylist(),
+                (bool(f) for f in geo["is_anomaly"].to_pylist()),
+                strict=True,
+            )
+        )
 
     def classify_detector_consensus(
         self,
         pattern_id: str,
         *,
         detectors: tuple[str, ...] = (
-            "delta_norm",
+            "pattern_score",
             "neighbor_contamination",
             "segment_shift",
             "density_gap",
@@ -11991,7 +12464,10 @@ class GDSNavigator:
         in opposite directions ("anomalous globally but normal in segment") tells
         the investigator something the combined HMP score hides.
 
-        Band-gap thresholding (anomaly_threshold < normal_threshold) — each
+        The pattern's own detector (``pattern_score``, the stored ``conformal_p``)
+        votes clearly anomalous exactly when the row is flagged (its stored
+        ``is_anomaly``), and clearly normal above ``normal_threshold``.
+        Band-gap thresholding (anomaly_threshold < normal_threshold) — each other
         detector's per-entity p-value is split into three buckets:
             ``p < anomaly_threshold``                     -> clearly anomalous
             ``p > normal_threshold``                      -> clearly normal
@@ -12064,14 +12540,30 @@ class GDSNavigator:
             include_keys=include_keys,
         )
 
+        # The pattern's own detector votes the stored verdict: anomalous exactly
+        # when the row is flagged, never by re-thresholding its p at another level.
+        flags = self._stored_anomaly_flags(pattern_id, [r["primary_key"] for r in full_results])
         classified: list[dict[str, Any]] = []
         for r in full_results:
             p_per_det = r.get("p_per_detector", {}) or {}
-            anomalous = sorted(d for d, p in p_per_det.items() if p < anomaly_threshold)
-            normal = sorted(d for d, p in p_per_det.items() if p > normal_threshold)
-            borderline = sorted(
-                d for d, p in p_per_det.items() if anomaly_threshold <= p <= normal_threshold
-            )
+            flagged = flags.get(r["primary_key"], False)
+
+            def _vote(det: str, p: float, flagged: bool = flagged) -> str:
+                if det == "pattern_score":
+                    if flagged:
+                        return "anomalous"
+                elif p < anomaly_threshold:
+                    return "anomalous"
+                # A segment-level detector scores the entity's segment, not the
+                # entity: an ordinary segment is no evidence the entity is normal.
+                if det in _SEGMENT_LEVEL_DETECTORS:
+                    return "borderline"
+                return "normal" if p > normal_threshold else "borderline"
+
+            votes = {d: _vote(d, p) for d, p in p_per_det.items()}
+            anomalous = sorted(d for d, v in votes.items() if v == "anomalous")
+            normal = sorted(d for d, v in votes.items() if v == "normal")
+            borderline = sorted(d for d, v in votes.items() if v == "borderline")
             # n_detectors_fired counts every detector that returned a p-value,
             # including borderline ones (they ARE firing, just not voting).
             n_fired = len(anomalous) + len(normal) + len(borderline)
@@ -12593,7 +13085,8 @@ class GDSNavigator:
             "anomalous_count": 1 if is_anom else 0,
             "anomalous_keys": [primary_key] if is_anom else [],
         }
-        if "conformal_p" in geo.column_names:
+        pattern = self._storage.read_sphere().patterns.get(pattern_id)
+        if _uses_calibrated_score(pattern) and "conformal_p" in geo.column_names:
             cp = geo["conformal_p"][0].as_py()
             if cp is not None:
                 result["conformal_p"] = round(float(cp), 6)
@@ -15723,21 +16216,6 @@ class GDSNavigator:
         pattern = sphere.patterns[pattern_id]
         dim_labels = pattern.dim_labels
 
-        # Read conformal_p from geometry table (not on Polygon dataclass)
-        conformal_p = None
-        try:
-            version = self._resolve_version(pattern_id)
-            geo_row = self._storage.read_geometry(
-                pattern_id,
-                version,
-                primary_key=primary_key,
-                columns=["conformal_p"],
-            )
-            if geo_row.num_rows > 0 and "conformal_p" in geo_row.schema.names:
-                conformal_p = float(geo_row.column("conformal_p")[0].as_py())
-        except _NAVIGATION_RECOVERABLE_ERRORS:
-            pass
-
         # Temporal context + reputation
         temporal_slices = None
         reputation = self.solid_reputation(primary_key, pattern_id)
@@ -15753,13 +16231,14 @@ class GDSNavigator:
                 primary_key, pattern_id, pattern, polygon, temporal_slices, reputation
             )
 
-        theta_norm = float(np.linalg.norm(pattern.theta)) if pattern.theta is not None else 0.0
+        # The θ the stored verdict was taken against (the row's group on a grouped pattern).
+        theta_norm = self._row_theta_norm(pattern, primary_key)
         explanation = build_explanation(
             delta=polygon.delta,
             dim_labels=dim_labels,
             theta_norm=theta_norm,
+            is_anomaly=polygon.is_anomaly,
             delta_norm=polygon.delta_norm,
-            conformal_p=conformal_p,
             temporal_slices=temporal_slices,
             reputation=reputation,
             dimension_kinds=pattern.dimension_kinds,
@@ -15829,6 +16308,7 @@ class GDSNavigator:
         reference = self._storage.read_reference(pattern_id, group=group)
         attribution = attribute(reference, z, ranks, p)
         explanation = build_calibrated_explanation(
+            is_anomaly=polygon.is_anomaly,
             conformal_p=p,
             anomaly_score=float(row["anomaly_score"][0].as_py()),
             alpha=1.0 - float(pattern.anomaly_percentile) / 100.0,
@@ -15846,6 +16326,9 @@ class GDSNavigator:
         explanation["pattern_id"] = pattern_id
         if group is not None:
             explanation["score_group"] = group
+        flags = self._reliability_flags_of(polygon, pattern=pattern)
+        if flags is not None:
+            explanation["reliability_flags"] = flags
         return explanation
 
     def find_diverse_explanations(
@@ -15854,12 +16337,12 @@ class GDSNavigator:
         *,
         pattern_id: str,
         n_hypotheses: int = 3,
-        min_contribution_pct: float = 0.10,
+        min_contribution_share: float = 0.10,
         validate: bool = False,
     ) -> dict[str, Any]:
         """Diverse-cover explanation: up to K disjoint hypotheses, each
         a small set of dimensions that jointly explain at least
-        ``min_contribution_pct`` of the entity's anomaly mass.
+        ``min_contribution_share`` of the entity's anomaly mass.
 
         Where ``explain_anomaly`` ranks every dim by its share of
         ``delta_norm²`` and returns the full ordered list,
@@ -15889,14 +16372,14 @@ class GDSNavigator:
         neutralising that subset alone would clear the anomaly flag.
 
         Greedy cover is deterministic: the same ``contributions`` /
-        ``min_contribution_pct`` pair always produces the same dim
+        ``min_contribution_share`` pair always produces the same dim
         sets.
 
         Args:
             primary_key: anomalous entity to explain.
             pattern_id: pattern whose geometry holds the entity row.
             n_hypotheses: requested number of hypotheses ``K``.
-            min_contribution_pct: joint-share floor a hypothesis must
+            min_contribution_share: joint-share floor a hypothesis must
                 clear before it is emitted, in ``[0, 1]``.
             validate: when ``True``, replay each hypothesis through
                 ``simulate_dimension_change`` and attach a
@@ -15920,7 +16403,7 @@ class GDSNavigator:
 
             ``"diversity_unavailable_top1_only"`` fires when a single
             dim covers so much mass that no second hypothesis can
-            clear ``min_contribution_pct``; the response carries one
+            clear ``min_contribution_share``; the response carries one
             primary hypothesis (passes the floor) plus one secondary
             (``is_degraded=True``, ``joint_contribution_pct`` below
             the floor) so the agent at least sees the runner-up dim.
@@ -15935,9 +16418,9 @@ class GDSNavigator:
             raise GDSNavigationError(
                 f"n_hypotheses must be >= 1; got {n_hypotheses}",
             )
-        if min_contribution_pct < 0.0 or min_contribution_pct > 1.0:
+        if min_contribution_share < 0.0 or min_contribution_share > 1.0:
             raise GDSNavigationError(
-                f"min_contribution_pct must be in [0, 1]; got {min_contribution_pct}",
+                f"min_contribution_share must be in [0, 1]; got {min_contribution_share}",
             )
 
         sphere = self._storage.read_sphere()
@@ -15988,7 +16471,7 @@ class GDSNavigator:
             contributions,
             pattern.dim_labels,
             n_hypotheses=n_hypotheses,
-            min_contribution_pct=min_contribution_pct,
+            min_contribution_share=min_contribution_share,
         )
 
         # Graceful-degrade fallback: when a single dim dominates so much
@@ -16115,7 +16598,7 @@ class GDSNavigator:
                 "joint_contribution_pct": sec_pct,
                 "narrative": (
                     f"driven by {sec_label} "
-                    f"(below {min_contribution_pct * 100:.0f}% floor — "
+                    f"(below {min_contribution_share * 100:.0f}% floor — "
                     f"reported for visibility)"
                 ),
                 "is_degraded": True,
@@ -16173,11 +16656,11 @@ class GDSNavigator:
         ``π7_attract_hub`` (hub concentration signal) into one bounded DAG.
         Replaces the former linear ``explain_anomaly_chain``.
 
-        Severity uses one scale for every node:
-        ``"normal" < "low" < "moderate" < "high" < "critical" < "extreme"``.
+        Severity uses the one scale of every verdict for every node:
+        ``"normal" < "low" < "medium" < "high" < "extreme"``.
         Contagion grading: < ``contagion_min_threshold`` → no branch, then
-        ``low`` (>= threshold), ``moderate`` (>= 0.25), ``high`` (>= 0.50),
-        ``critical`` (>= 0.75).
+        ``low`` (>= threshold), ``medium`` (>= 0.25), ``high`` (>= 0.50),
+        ``extreme`` (>= 0.75).
 
         Per-node candidates (contagion, edge-counterparty, hub) are collected,
         scored by unified severity strength, then the top ``max_branches`` are
@@ -16265,21 +16748,10 @@ class GDSNavigator:
         except (*_NAVIGATION_RECOVERABLE_ERRORS, GDSError):
             pattern_version = 0
 
-        # Unified severity scale used by every node in the DAG.
-        # The legacy "medium" label from explain_anomaly is mapped to "moderate"
-        # so the whole tree speaks one vocabulary.
-        _SEVERITY_STRENGTH = {
-            "normal": 0,
-            "low": 1,
-            "medium": 2,
-            "moderate": 2,
-            "high": 3,
-            "critical": 4,
-            "extreme": 5,
-        }
+        # The one severity scale (engine.verdict.SEVERITIES) for every node.
+        from hypertopos.engine.verdict import SEVERITIES
 
-        def _normalise_severity(sev: str) -> str:
-            return "moderate" if sev == "medium" else sev
+        _SEVERITY_STRENGTH = {s: i for i, s in enumerate(SEVERITIES)}
 
         # Session-scope (navigator-instance) caches keyed by (pattern_version, entity).
         # Survive across multiple trace_root_cause calls within one session — critical
@@ -16328,11 +16800,11 @@ class GDSNavigator:
             if score < contagion_min_threshold:
                 return None
             if score >= 0.75:
-                return "critical"
+                return "extreme"
             if score >= 0.50:
                 return "high"
             if score >= 0.25:
-                return "moderate"
+                return "medium"
             return "low"
 
         visited: set[str] = set()
@@ -16375,7 +16847,7 @@ class GDSNavigator:
                     children=[],
                 )
 
-            severity = _normalise_severity(explanation.get("severity", "normal"))
+            severity = explanation.get("severity", "normal")
             top_dims = explanation.get("top_dimensions", [])[:max_branches]
             evidence: dict[str, Any] = {
                 "top_dimensions": top_dims,
@@ -16554,21 +17026,19 @@ class GDSNavigator:
                     stats["truncated"] = True
                 picked_cps = anomalous_cps[:edge_counterparty_top_n]
                 first_dim = top_dims[0] if top_dims else {}
-                via_dim = first_dim.get("label") or first_dim.get("dim")
+                via_dim = first_dim.get("dim")
 
                 for anom_cp in picked_cps:
                     cp_key = anom_cp.get("primary_key") or anom_cp.get("key")
                     if not cp_key:
                         continue
                     rank_pct = float(anom_cp.get("score_rank_pct") or 0.0)
-                    if rank_pct >= 99.9:
+                    if rank_pct >= 99.0:
                         cp_sev_hint = "extreme"
-                    elif rank_pct >= 99.0:
-                        cp_sev_hint = "critical"
                     elif rank_pct >= 95.0:
                         cp_sev_hint = "high"
                     else:
-                        cp_sev_hint = "moderate"
+                        cp_sev_hint = "medium"
                     edge_pot_evidence: dict[str, Any] | None = None
                     try:
                         # Only score / delta_distance / pair_tx_count are consumed
@@ -16720,7 +17190,7 @@ class GDSNavigator:
             top_witness = None
             td = root_node.evidence.get("top_dimensions") or []
             if td and isinstance(td[0], dict):
-                top_witness = td[0].get("label") or td[0].get("dim")
+                top_witness = td[0].get("dim")
 
             # Walk the whole tree to collect the set of branch roles actually
             # emitted — saves the agent a traversal pass.
@@ -17545,6 +18015,54 @@ class GDSNavigator:
     # hub-anomaly, composite-subgroup, collective-drift, temporal-burst)
     # ------------------------------------------------------------------
 
+    def _row_group_stats(self, pattern: Any, primary_key: str) -> Any:
+        """The group or mixture-component statistics ``primary_key`` was scored with, or None.
+
+        A θ pattern with per-group statistics or mixture components takes each
+        row's delta against its group's (component's) μ/σ and flags it against
+        that θ; None means the population statistics apply.
+        """
+        if pattern.gmm_components and not _uses_calibrated_score(pattern):
+            row = self._storage.read_geometry(
+                pattern.pattern_id,
+                self._resolve_version(pattern.pattern_id),
+                primary_key=primary_key,
+                columns=["primary_key", "score_group"],
+            )
+            if row.num_rows == 0 or "score_group" not in row.column_names:
+                return None
+            component = row["score_group"][0].as_py()
+            return pattern.gmm_components[int(component)] if component is not None else None
+        if not pattern.group_stats or not pattern.group_by_property:
+            return None
+        line_id = pattern.entity_line_id
+        version = self._manifest.line_versions[line_id]
+        cache_key = (line_id, version, pattern.group_by_property)
+        keys = self._group_key_cache.get(cache_key)
+        if keys is None:
+            points = self._storage.read_points(
+                line_id, version, columns=["primary_key", pattern.group_by_property]
+            )
+            # The build's group key: the whole column converted at once, so an
+            # integer column with nulls keys "1.0" / "nan" as it did there.
+            group_ids = points[pattern.group_by_property].to_numpy(zero_copy_only=False)
+            keys = dict(
+                zip(
+                    pc.cast(points["primary_key"], pa.string()).to_pylist(),
+                    group_ids.astype(str).tolist(),
+                    strict=True,
+                )
+            )
+            self._group_key_cache[cache_key] = keys
+        group = keys.get(str(primary_key))
+        return pattern.group_stats.get(group) if group is not None else None
+
+    def _row_theta_norm(self, pattern: Any, primary_key: str) -> float:
+        """θ norm the stored verdict of ``primary_key`` was taken against."""
+        stats = self._row_group_stats(pattern, primary_key)
+        theta = stats.theta if stats is not None else pattern.theta
+        return float(np.linalg.norm(theta)) if theta is not None else 0.0
+
     def assess_false_positive(
         self,
         primary_key: str,
@@ -17554,9 +18072,12 @@ class GDSNavigator:
     ) -> dict[str, Any]:
         """Assess whether an anomalous entity is a stable anomaly or borderline.
 
-        Perturbs theta_norm by ±perturbation_pct N times and counts how many
-        perturbations flip the anomaly verdict.  High stability → real anomaly,
-        low stability → likely false positive near the decision boundary.
+        Perturbs the decision boundary by ±perturbation_pct N times and counts
+        how many perturbations flip the verdict: the alarm budget around the
+        stored conformal p-value on a calibrated pattern, the row's own (group)
+        θ around its delta_norm otherwise. High stability → real anomaly, low
+        stability → likely false positive near the decision boundary. An entity
+        the stored verdict does not flag is ``not_anomaly``.
         """
         sphere = self._storage.read_sphere()
         pattern = sphere.patterns.get(pattern_id)
@@ -17568,7 +18089,7 @@ class GDSNavigator:
             pattern_id,
             version,
             primary_key=primary_key,
-            columns=["primary_key", "delta_norm", "is_anomaly"],
+            columns=["primary_key", "delta_norm", "is_anomaly", "conformal_p"],
         )
         if geo.num_rows == 0:
             raise GDSEntityNotFoundError(
@@ -17577,23 +18098,49 @@ class GDSNavigator:
 
         delta_norm = float(geo["delta_norm"][0].as_py())
         is_anomaly = bool(geo["is_anomaly"][0].as_py())
-        theta_norm = float(np.linalg.norm(pattern.theta)) if pattern.theta is not None else 0.0
+        calibrated = _uses_calibrated_score(pattern)
+        if calibrated:
+            from hypertopos.engine.verdict import budget_alpha, stable_at_alpha
+
+            alpha = budget_alpha(float(pattern.anomaly_percentile))
+            p_raw = geo["conformal_p"][0].as_py()
+            conformal_p = float(p_raw) if p_raw is not None else None
+            boundary: dict[str, Any] = {"conformal_p": conformal_p, "alpha": round(alpha, 6)}
+        else:
+            theta_norm = self._row_theta_norm(pattern, primary_key)
+            boundary = {"delta_norm": round(delta_norm, 4), "theta_norm": round(theta_norm, 4)}
 
         if not is_anomaly:
             return {
                 "primary_key": primary_key,
                 "verdict": "not_anomaly",
-                "delta_norm": round(delta_norm, 4),
-                "theta_norm": round(theta_norm, 4),
+                **boundary,
                 "interpretation": f"Entity {primary_key} is not flagged as anomaly.",
             }
 
-        margin = delta_norm - theta_norm
         # Fixed seed: the same entity gets the same verdict on every call.
         rng = np.random.default_rng(42)
         offsets = rng.uniform(-perturbation_pct, perturbation_pct, size=n_perturbations)
-        perturbed_thetas = theta_norm * (1.0 + offsets)
-        flips = int(np.sum(delta_norm < perturbed_thetas))
+        if calibrated and conformal_p is None:
+            # No stored p-value: the boundary cannot be perturbed.
+            return {
+                "primary_key": primary_key,
+                **boundary,
+                "stability_score": None,
+                "verdict": "unknown",
+                "interpretation": f"Entity {primary_key} has no stored p-value to perturb.",
+            }
+        if calibrated:
+            flips = sum(
+                not stable_at_alpha(is_anomaly=True, conformal_p=conformal_p, alpha=a, budget=alpha)
+                for a in alpha * (1.0 + offsets)
+            )
+            where = f"p={conformal_p}, alpha={alpha:.4f}"
+        else:
+            margin = delta_norm - theta_norm
+            flips = int(np.sum(delta_norm < theta_norm * (1.0 + offsets)))
+            boundary["margin"] = round(margin, 4)
+            where = f"delta_norm={delta_norm:.4f}, theta={theta_norm:.4f}, margin={margin:.4f}"
         stability_score = 1.0 - (flips / n_perturbations)
 
         if stability_score > 0.8:
@@ -17604,16 +18151,13 @@ class GDSNavigator:
             verdict = "likely_false_positive"
 
         interpretation = (
-            f"Entity {primary_key}: delta_norm={delta_norm:.4f}, "
-            f"theta={theta_norm:.4f}, margin={margin:.4f}. "
+            f"Entity {primary_key}: {where}. "
             f"Stability={stability_score:.2f} ({flips}/{n_perturbations} flips) "
             f"→ {verdict}."
         )
         return {
             "primary_key": primary_key,
-            "delta_norm": round(delta_norm, 4),
-            "theta_norm": round(theta_norm, 4),
-            "margin": round(margin, 4),
+            **boundary,
             "stability_score": round(stability_score, 4),
             "flips": flips,
             "verdict": verdict,
@@ -19125,7 +19669,7 @@ class GDSNavigator:
         against the stored reference, the other axes keep their stored ranks
         (``held_axes``), and the result carries ``anomaly_score_before/after``,
         ``conformal_p_before/after``, ``top_dimensions_after`` (``{dim, z,
-        bits}``, the evidence split ``explain_anomaly`` reports) and
+        bits, pct_of_total}``, the evidence split ``explain_anomaly`` reports) and
         ``dimensions_overridden`` (``{dim, old_value, new_value, old_z,
         new_z}``) in place of the shape-space ``delta_norm`` fields.
 
@@ -19139,7 +19683,7 @@ class GDSNavigator:
         per-dim before/after audit row for every override key.
         """
         from hypertopos.engine.geometry import GDSEngine as _GE
-        from hypertopos.engine.geometry import shapes_from_deltas
+        from hypertopos.engine.geometry import calibrated_shapes
 
         sphere = self._storage.read_sphere()
         if pattern_id not in sphere.patterns:
@@ -19211,9 +19755,16 @@ class GDSNavigator:
                 primary_key, pattern_id, pattern, tbl, set_dimension, resolved_indices, top_n
             )
 
+        # The row's own statistics: its group's μ/σ/θ on a grouped pattern.
+        stats = self._row_group_stats(pattern, primary_key) or pattern
         # Reconstruct shape-space vector that produced delta_before.
-        mu = np.asarray(pattern.mu, dtype=np.float64)
-        shape_before = shapes_from_deltas(delta_before, pattern)
+        mu = np.asarray(stats.mu, dtype=np.float64)
+        shape_before = calibrated_shapes(
+            delta_before,
+            mu=stats.mu,
+            sigma_diag=stats.sigma_diag,
+            dimension_weights=pattern.dimension_weights,
+        )
 
         shape_after = shape_before.copy()
         for label, value in set_dimension.items():
@@ -19221,7 +19772,7 @@ class GDSNavigator:
 
         # Recompute delta_after via the exact compute_delta formula.
         sigma = np.maximum(
-            np.asarray(pattern.sigma_diag, dtype=np.float64),
+            np.asarray(stats.sigma_diag, dtype=np.float64),
             _GE.SIGMA_EPSILON,
         )
         delta_after = (shape_after - mu) / sigma
@@ -19233,9 +19784,12 @@ class GDSNavigator:
 
         delta_norm_after = float(np.linalg.norm(delta_after))
         theta_norm = float(
-            np.linalg.norm(np.asarray(pattern.theta, dtype=np.float64)),
+            np.linalg.norm(np.asarray(stats.theta, dtype=np.float64)),
         )
-        is_anomaly_after = theta_norm > 0.0 and delta_norm_after >= theta_norm
+        # Stored deltas are float32: a row exactly at θ stays flagged.
+        from hypertopos.engine.verdict import at_or_above_theta
+
+        is_anomaly_after = at_or_above_theta(delta_norm_after, theta_norm)
 
         if delta_norm_before > 0.0:
             pct_change = (delta_norm_after - delta_norm_before) / delta_norm_before * 100.0
@@ -19243,24 +19797,15 @@ class GDSNavigator:
             pct_change = float("inf") if delta_norm_after > 0.0 else 0.0
 
         # Top witness dims after, ranked by squared-delta contribution.
-        delta_sq = delta_after**2
+        delta_sq = np.asarray(delta_after, dtype=np.float64) ** 2
         total = float(delta_sq.sum())
-        order = np.argsort(-delta_sq)[: max(0, int(top_n))]
-        dim_labels = pattern.dim_labels
-        top_witness_dims_after: list[dict[str, Any]] = []
-        for i in order:
-            idx = int(i)
-            top_witness_dims_after.append(
-                {
-                    "dim_label": dim_labels[idx],
-                    "dim_index": idx,
-                    "contribution_pct": round(
-                        float(delta_sq[idx]) / max(total, 1e-12) * 100.0,
-                        4,
-                    ),
-                    "delta": round(float(delta_after[idx]), 4),
-                }
-            )
+        top_witness_dims_after = dimension_entries(
+            pattern.dim_labels,
+            np.asarray(delta_after, dtype=np.float64),
+            delta_sq / max(total, 1e-12) * 100.0,
+            value_key="delta",
+            top_n=max(0, int(top_n)),
+        )
 
         # Audit row for each overridden dim, in original key order.
         dimensions_overridden: list[dict[str, Any]] = []
@@ -19351,11 +19896,13 @@ class GDSNavigator:
 
         attribution = robust.attribute(ref, cf.score_delta, cf.axis_ranks, cf.conformal_p)
         ranked = sorted(attribution.dim_bits.items(), key=lambda kv: -kv[1])
+        total_bits = sum(b for _, b in ranked if b > 0.0)
         top_dimensions_after = [
             {
                 "dim": d,
                 "z": float(cf.score_delta[ref.dims.index(d)]),
                 "bits": float(b),
+                "pct_of_total": round(100.0 * b / total_bits, 1),
             }
             for d, b in ranked[: max(0, int(top_n))]
             if b > 0.0
@@ -19852,9 +20399,7 @@ class GDSNavigator:
         # already-cheap delta_norm/is_anomaly summary) is enough.
         if include_reliability_flags:
 
-            def _reliability_flags_lookup() -> dict[str, Any]:
-                from hypertopos.engine.geometry import compute_reliability_flags
-
+            def _reliability_flags_lookup() -> dict[str, Any] | None:
                 sphere = self._storage.read_sphere()
                 pat = sphere.patterns.get(pattern_id)
                 if pat is None:
@@ -19864,11 +20409,7 @@ class GDSNavigator:
                     pattern_id,
                     self._manifest,
                 )
-                return compute_reliability_flags(
-                    poly.delta,
-                    pattern=pat,
-                    anomaly_confidence=poly.anomaly_confidence,
-                )
+                return self._reliability_flags_of(poly, pattern=pat)
 
             out["reliability_flags"] = _safe(
                 "reliability_flags",
@@ -20243,6 +20784,7 @@ class GDSNavigator:
         """
         from hypertopos.builder._theta_sensitivity import (
             derive_stable_band_and_cliffs,
+            uncomputed_spread_to_null,
         )
         from hypertopos.model.sphere import ThetaSensitivityReport
 
@@ -20269,7 +20811,7 @@ class GDSNavigator:
             pattern_id=fit.pattern_id,
             calibration_epoch=fit.calibration_epoch,
             population_size=fit.population_size,
-            theta_sensitivity=fit.theta_sensitivity,
+            theta_sensitivity=uncomputed_spread_to_null(fit.theta_sensitivity),
             stable_band=derived["stable_band"],
             cliffs=derived["cliffs"],
             n_cliffs=derived["n_cliffs"],
@@ -20475,6 +21017,20 @@ class GDSNavigator:
                 f"find_calibration_influencers: pattern {pattern_id!r} is ranked by its "
                 "calibrated score, whose rank-based reference no single entity can "
                 "mask itself in; use explain_anomaly for why an entity is flagged"
+            )
+        if pattern.group_stats:
+            # The leave-one-out refit runs on the population μ/σ/θ; each row's
+            # stored verdict was taken against its own group's.
+            raise ValueError(
+                f"find_calibration_influencers: pattern {pattern_id!r} flags each row "
+                "against its own group's θ (per-group statistics); the population "
+                "leave-one-out would not match its verdicts"
+            )
+        if pattern.gmm_components:
+            raise ValueError(
+                f"find_calibration_influencers: pattern {pattern_id!r} flags each row "
+                "against its own mixture component's θ; the population leave-one-out "
+                "would not match its verdicts"
             )
 
         version = self._manifest.pattern_versions[pattern_id]
@@ -21503,6 +22059,10 @@ class GDSNavigator:
 
         if dim_pairs is not None:
             label_to_local = {dim_labels[i]: idx for idx, i in enumerate(usable_idx)}
+            # A derived dimension is also accepted by its line id (``_d_<name>``).
+            for idx, i in enumerate(usable_idx):
+                if i < len(pattern.relations):
+                    label_to_local.setdefault(pattern.relations[i].line_id, idx)
             unknown = [name for pair in dim_pairs for name in pair if name not in label_to_local]
             if unknown:
                 raise GDSNavigationError(

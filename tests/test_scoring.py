@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import pickle
 
 import numpy as np
@@ -287,6 +288,11 @@ def test_pickle_round_trip():
     np.testing.assert_array_equal(
         restored.score(table).anomaly_score, calibration.score(table).anomaly_score
     )
+    # When the fit ran (UTC) is saved with the calibration.
+    assert calibration.calibrated_at is not None
+    offset = calibration.calibrated_at.utcoffset()
+    assert offset is not None and offset.total_seconds() == 0
+    assert restored.calibrated_at == calibration.calibrated_at
 
 
 def test_p_value_and_rank_are_exact_ratios():
@@ -563,9 +569,13 @@ def test_fit_scored_returns_the_member_scores(monkeypatch, current, grouping):
         assert scores.calibration_scope.tolist() == rescored.calibration_scope.tolist()
     else:
         assert scores.calibration_scope is None and rescored.calibration_scope is None
-    # The calibration itself is the one fit returns, to the byte (it is what is saved).
+    # The calibration itself is the one fit returns, to the byte (it is what is saved),
+    # apart from when each fit ran.
     plain = FrozenCalibration.fit(table, DIMS, **settings)  # type: ignore[arg-type]
-    assert pickle.dumps(plain) == pickle.dumps(calibration)
+    assert calibration.calibrated_at is not None
+    assert plain.calibrated_at is not None and plain.calibrated_at >= calibration.calibrated_at
+    same_time = dataclasses.replace(plain, calibrated_at=calibration.calibrated_at)
+    assert pickle.dumps(same_time) == pickle.dumps(calibration)
 
 
 def _discrete_table(n: int = 2000) -> pa.Table:

@@ -55,7 +55,7 @@ def score(
         fitted population. With the ``current`` axis
         (``score_axes=("mahal", "current")``) new entities are scored on
         ``mahal`` alone, against the population's scores without ``current``,
-        so a scored batch keeps the alarm budget. ``sphere_of`` on the
+        so each row in the scored batch is flagged with probability at most α. ``sphere_of`` on the
         result gives the calibration; ``explain(result, events=df)`` explains its
         entities from the events they were scored on.
     """

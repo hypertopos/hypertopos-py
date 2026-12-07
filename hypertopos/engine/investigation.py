@@ -10,24 +10,21 @@ from typing import Any
 
 import numpy as np
 
+from hypertopos.engine import verdict
 from hypertopos.engine.geometry import GDSEngine, _per_dim_anomaly_contributions
 
 
-def calibrated_severity(conformal_p: float, alpha: float) -> str:
-    """Severity of a calibrated anomaly from its p-value and the alarm budget ``alpha``.
+def calibrated_severity(conformal_p: float, alpha: float, *, is_anomaly: bool | None = None) -> str:
+    """Severity of a calibrated row from its p-value and the alarm budget ``alpha``.
 
-    ``normal`` above the budget; inside it ``low`` / ``medium`` / ``high`` /
-    ``extreme`` at ``alpha``, ``alpha/2``, ``alpha/5`` and ``alpha/50``.
+    ``normal`` iff the stored ``is_anomaly`` flag is False; a flagged row is
+    ``low`` / ``medium`` / ``high`` / ``extreme`` at ``alpha``, ``alpha/2``,
+    ``alpha/5`` and ``alpha/50``. Without the flag it is ``conformal_p <=
+    alpha`` compared at the float32 precision ``conformal_p`` is stored in.
     """
-    if conformal_p > alpha:
-        return "normal"
-    if conformal_p <= alpha / 50:
-        return "extreme"
-    if conformal_p <= alpha / 5:
-        return "high"
-    if conformal_p <= alpha / 2:
-        return "medium"
-    return "low"
+    if is_anomaly is None:
+        is_anomaly = bool(np.float32(conformal_p) <= np.float32(alpha))
+    return verdict.severity(is_anomaly=is_anomaly, conformal_p=conformal_p, alpha=alpha)
 
 
 def build_calibrated_explanation(
@@ -42,6 +39,7 @@ def build_calibrated_explanation(
     delta_norm: float,
     temporal_slices: int | None = None,
     reputation: dict[str, Any] | None = None,
+    is_anomaly: bool | None = None,
 ) -> dict[str, Any]:
     """Explanation of an entity on a pattern ranked by its calibrated evidence score.
 
@@ -49,9 +47,10 @@ def build_calibrated_explanation(
     within the Mahalanobis axis, over the named dimensions (``top_dimensions``,
     each with its rank-Gaussian coordinate ``z``). ``delta_norm`` is the
     shape-space norm, reported for reference only — the boundary is the
-    alarm budget ``alpha`` on ``conformal_p``.
+    alarm budget ``alpha`` on ``conformal_p``. ``is_anomaly`` is the stored
+    flag: ``severity`` is ``normal`` iff it is False.
     """
-    severity = calibrated_severity(conformal_p, alpha)
+    severity = calibrated_severity(conformal_p, alpha, is_anomaly=is_anomaly)
     result: dict[str, Any] = {
         "severity": severity,
         "conformal_p": float(conformal_p),
@@ -69,7 +68,7 @@ def build_calibrated_explanation(
                 "dim": d,
                 "z": round(score_delta[d], 4),
                 "bits": round(b, 4),
-                "pct_of_total": round(b / bits, 4) if bits > 0 else 0.0,
+                "pct_of_total": round(100.0 * b / bits, 1) if bits > 0 else 0.0,
             }
             for d, b in sorted(dim_bits.items(), key=lambda kv: -kv[1])
             if b > 0
@@ -86,10 +85,10 @@ def build_explanation(
     dim_labels: list[str],
     theta_norm: float,
     delta_norm: float,
-    conformal_p: float | None = None,
     temporal_slices: int | None = None,
     reputation: dict[str, Any] | None = None,
     dimension_kinds: list[str] | None = None,
+    is_anomaly: bool | None = None,
 ) -> dict[str, Any]:
     """Build structured anomaly explanation combining all available signals.
 
@@ -100,10 +99,23 @@ def build_explanation(
     pct_of_total}``: ``dim`` is the label, ``kind`` the dim's distribution
     family tag (present when *dimension_kinds* is given), ``delta`` the
     signed stored delta. Dims with no share are left out.
+
+    ``is_anomaly`` is the stored flag (pass the row's own group θ as
+    *theta_norm* on a grouped pattern); without it the builder's rule
+    ``theta_norm > 0 and delta_norm >= theta_norm`` decides.
     """
     delta = np.asarray(delta, dtype=np.float64)
 
-    if delta_norm <= theta_norm:
+    if is_anomaly is None:
+        is_anomaly = theta_norm > 0 and delta_norm >= theta_norm
+    severity = verdict.severity(
+        is_anomaly=is_anomaly,
+        conformal_p=None,
+        alpha=None,
+        delta_norm=delta_norm,
+        theta=theta_norm,
+    )
+    if severity == "normal":
         return {
             "severity": "normal",
             "delta_norm": round(delta_norm, 4),
@@ -111,14 +123,6 @@ def build_explanation(
         }
 
     ratio = delta_norm / theta_norm if theta_norm > 0 else 0.0
-    if ratio >= 2.5:
-        severity = "extreme"
-    elif ratio >= 1.5:
-        severity = "high"
-    elif ratio >= 1.1:
-        severity = "medium"
-    else:
-        severity = "low"
 
     witness = GDSEngine.witness_set(delta, theta_norm, dim_labels)
     anti_w = GDSEngine.anti_witness(delta, theta_norm, dim_labels)
@@ -136,7 +140,7 @@ def build_explanation(
     order = sorted(range(n), key=lambda j: -contribs[j]) if total > 0 else []
     top_dims: list[dict[str, Any]] = []
     for i in order:
-        pct = round(float(contribs[i]) / total, 4)
+        pct = round(100.0 * float(contribs[i]) / total, 1)
         if pct <= 0.0:
             continue
         entry: dict[str, Any] = {"dim": dim_labels[i]}
@@ -155,8 +159,6 @@ def build_explanation(
         "repair": anti_w,
         "top_dimensions": top_dims,
     }
-    if conformal_p is not None:
-        result["conformal_p"] = round(conformal_p, 6)
     if temporal_slices is not None:
         result["temporal_slices"] = temporal_slices
     if reputation is not None:

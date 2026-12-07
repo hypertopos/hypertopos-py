@@ -205,14 +205,14 @@ def test_different_seeds_produce_different_output():
 # ---------------------------------------------------------------------------
 
 
-def test_default_uses_cheap_path_zero_std():
-    """Default `n_bootstraps=0` returns zero std fields (no bootstrap)."""
+def test_default_uses_cheap_path_null_std():
+    """Default `n_bootstraps=0` leaves the std fields null (no bootstrap)."""
     rng = np.random.default_rng(0)
     delta_norms = rng.normal(loc=0.0, scale=1.0, size=10_000)
     out = compute_theta_sensitivity(delta_norms)
     for p in range(90, 100):
-        assert out[f"p{p}"]["theta_std"] == 0.0
-        assert out[f"p{p}"]["anomaly_count_std"] == 0.0
+        assert out[f"p{p}"]["theta_std"] is None
+        assert out[f"p{p}"]["anomaly_count_std"] is None
 
 
 def test_cheap_path_theta_matches_numpy_percentile():
@@ -259,17 +259,33 @@ def test_from_sorted_matches_compute_with_zero_bootstraps():
 
 
 def test_from_sorted_empty_array_returns_zeros():
-    """Defensive: empty input yields all-zero stats for every percentile."""
+    """Defensive: empty input yields zero means and rates, no spread, for every percentile."""
     out = compute_theta_sensitivity_from_sorted(np.array([], dtype=np.float64))
     for p in range(90, 100):
-        for field in (
-            "theta_mean",
-            "theta_std",
-            "anomaly_count_mean",
-            "anomaly_count_std",
-            "anomaly_rate",
-        ):
+        for field in ("theta_mean", "anomaly_count_mean", "anomaly_rate"):
             assert out[f"p{p}"][field] == 0.0
+        assert out[f"p{p}"]["theta_std"] is None
+        assert out[f"p{p}"]["anomaly_count_std"] is None
+
+
+def test_cheap_path_spread_is_null_not_zero():
+    """The cheap path runs no bootstrap: its spread was never computed, so it is null."""
+    out = compute_theta_sensitivity_from_sorted(np.sort(np.random.default_rng(0).normal(size=500)))
+    assert all(v["theta_std"] is None and v["anomaly_count_std"] is None for v in out.values())
+
+
+def test_stored_zero_spread_reads_as_null():
+    """Spheres built before the change stored 0.0 for the never-computed spread."""
+    from hypertopos.builder._theta_sensitivity import uncomputed_spread_to_null
+
+    stored = {"p90": {"theta_mean": 2.0, "theta_std": 0.0, "anomaly_count_std": 0.0}}
+    assert uncomputed_spread_to_null(stored)["p90"] == {
+        "theta_mean": 2.0,
+        "theta_std": None,
+        "anomaly_count_std": None,
+    }
+    measured = {"p90": {"theta_mean": 2.0, "theta_std": 0.1, "anomaly_count_std": 3.0}}
+    assert uncomputed_spread_to_null(measured) == measured
 
 
 def test_cheap_path_anomaly_rate_complement():

@@ -318,15 +318,23 @@ _STALE_THRESHOLD_DAYS = 180
 def check_stale_forecast(
     last_timestamp: datetime,
     forecast: dict[str, Any],
+    *,
+    data_end: datetime | None,
 ) -> dict[str, Any]:
-    """Override reliability to 'low' and add stale_warning if temporal data is old."""
-    from datetime import UTC
+    """Override reliability to 'low' and add stale_warning when the entity's
+    history stops well before the population's latest data (``data_end``).
 
-    age_days = (datetime.now(UTC) - last_timestamp).days
+    Measured against the data, not the wall clock: on a historical dataset every
+    entity would otherwise be stale. ``data_end`` None (unknown) gives no warning.
+    """
+    if data_end is None:
+        return forecast
+    age_days = (data_end - last_timestamp).days
     if age_days > _STALE_THRESHOLD_DAYS:
         forecast["reliability"] = "low"
         forecast["stale_warning"] = (
             f"Forecast extrapolated from slices ending {last_timestamp.date().isoformat()} "
-            f"({age_days} days ago). Drift trajectory may no longer reflect current behavior."
+            f"({age_days} days before the latest data). Drift trajectory may no longer "
+            "reflect current behavior."
         )
     return forecast

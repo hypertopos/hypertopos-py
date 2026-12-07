@@ -5,7 +5,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 14.68196297,
-      "conformal_p": 0.0008333333535,
+      "conformal_p": null,
       "delta": [
         0.0,
         14.68196297
@@ -18,7 +18,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 13.125453,
-      "conformal_p": 0.001666666707,
+      "conformal_p": null,
       "delta": [
         0.0,
         13.125453
@@ -31,7 +31,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 8.491706848,
-      "conformal_p": 0.002499999944,
+      "conformal_p": null,
       "delta": [
         0.0,
         8.491706848
@@ -44,7 +44,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 7.968487263,
-      "conformal_p": 0.003333333414,
+      "conformal_p": null,
       "delta": [
         0.0,
         7.968487263
@@ -57,7 +57,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 7.147213936,
-      "conformal_p": 0.004166666884,
+      "conformal_p": null,
       "delta": [
         0.0,
         7.147213936
@@ -70,7 +70,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 7.11359787,
-      "conformal_p": 0.004999999888,
+      "conformal_p": null,
       "delta": [
         0.0,
         7.11359787
@@ -83,7 +83,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 6.686235428,
-      "conformal_p": 0.005833333358,
+      "conformal_p": null,
       "delta": [
         0.0,
         6.686235428
@@ -96,7 +96,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 6.499014854,
-      "conformal_p": 0.006666666828,
+      "conformal_p": null,
       "delta": [
         0.0,
         6.499014854
@@ -109,7 +109,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 6.039201736,
-      "conformal_p": 0.007499999832,
+      "conformal_p": null,
       "delta": [
         0.0,
         6.039201736
@@ -122,7 +122,7 @@
     {
       "anomaly_confidence": 1.0,
       "anomaly_score": 5.809378147,
-      "conformal_p": 0.008333333768,
+      "conformal_p": null,
       "delta": [
         0.0,
         5.809378147

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
@@ -125,6 +126,8 @@ class FrozenCalibration:
     # the fitted population, (len(shrink), Q) in ``shrink`` order; None without ``shrink``,
     # and on a calibration saved before measured ranks existed.
     raw_grid: np.ndarray | None = None
+    # When the calibration was fitted (UTC); None on a calibration saved before it was kept.
+    calibrated_at: datetime | None = None
 
     @classmethod
     def fit(
@@ -167,6 +170,7 @@ class FrozenCalibration:
 
         ``window_days`` is the calendar span of the events behind ``table``,
         kept so a later batch can be checked for the same window length.
+        ``calibrated_at`` records when the fit ran (UTC).
 
         ``halves`` ``(t0, t_mid)``: ``table`` carries the ``STATE_COLUMNS`` of
         its events split at ``t_mid``, and the score adds the ``current``
@@ -313,6 +317,7 @@ class FrozenCalibration:
             key=key if halves is not None else None,
             vel_keys=vel_keys,
             raw_grid=None if measured is None else fit_cdf(measured)[0],
+            calibrated_at=datetime.now(UTC),
         )
         return calibration, fitted
 
@@ -320,7 +325,8 @@ class FrozenCalibration:
         """Score ``table`` against the frozen population (no recalibration).
 
         New entities (the default) are calibrated against out-of-fold scores of
-        the population, so they keep the alarm budget; ``members=True`` rescores
+        the population, so each row's flag probability stays at most α;
+        ``members=True`` rescores
         the fitted table itself with its in-sample p-values, as a build stores.
         With the ``current`` axis, rows carrying ``STATE_COLUMNS`` are scored
         on it (their halves split wherever they were computed); rows without

@@ -156,7 +156,7 @@ def test_pattern_dim_labels_no_aggregations_unchanged():
         version=1,
         status="production",
     )
-    assert pat.dim_labels == ["_d_tx_out_count", "_d_sum_out"]
+    assert pat.dim_labels == ["tx_out_count", "sum_out"]
     assert pat.delta_dim() == 2
 
 
@@ -193,7 +193,7 @@ def test_pattern_dim_labels_aggregations_with_empty_dims():
             dims=None,
         ),
     )
-    assert pat.dim_labels == ["_d_tx_out_count"]
+    assert pat.dim_labels == ["tx_out_count"]
     assert pat.delta_dim() == 1
 
 

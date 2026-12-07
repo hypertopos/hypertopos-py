@@ -626,6 +626,11 @@ class GDSReader:
             reference_epoch=raw.get("reference_epoch"),
             score_per_group=bool(raw.get("score_per_group", False)),
             anomaly_percentile=float(raw.get("anomaly_percentile", 95.0)),
+            temporal_data_end=(
+                datetime.fromisoformat(raw["temporal_data_end"])
+                if raw.get("temporal_data_end")
+                else None
+            ),
         )
 
     def _parse_alias(self, raw: dict[str, Any]) -> Alias:
@@ -1370,19 +1375,15 @@ class GDSReader:
     ) -> pa.Table:
         """Read points from Lance dataset. Uses scanner for predicate pushdown."""
         ds = self._open(None, str(lance_path))
-        filter_parts: list[str] = []
+        # Typed expressions, not SQL text: a column name or value is never parsed.
+        conditions = [pc.field(col) == val for col, val in (filters or {}).items()]
         if primary_key is not None:
-            escaped_pk = primary_key.replace("'", "''")
-            filter_parts.append(f"primary_key = '{escaped_pk}'")
-        if filters:
-            for col, val in filters.items():
-                if isinstance(val, str):
-                    escaped_val = val.replace("'", "''")
-                    filter_parts.append(f"{col} = '{escaped_val}'")
-                else:
-                    filter_parts.append(f"{col} = {val}")
-        if filter_parts:
-            return ds.scanner(filter=" AND ".join(filter_parts)).to_table()
+            conditions.append(pc.field("primary_key") == primary_key)
+        if conditions:
+            combined = conditions[0]
+            for condition in conditions[1:]:
+                combined = combined & condition
+            return ds.scanner(filter=combined).to_table()
         return ds.to_table()
 
     # ------------------------------------------------------------------
@@ -1415,6 +1416,19 @@ class GDSReader:
                     f"pattern '{pattern_id}' has no score group {group!r}; stored groups: {names}"
                 )
             return group_reference_from_arrays(data, names.index(group))
+
+    def read_reference_flat_dims(self, pattern_id: str, epoch: int | None = None) -> frozenset[str]:
+        """Score dims whose quantile sketch in the population reference is flat.
+
+        The calibrated score ranks a dim's values through that sketch, so a flat
+        sketch (no spread in the fitted values) gives every entity the same
+        coordinate there. Reads only the sketch, not the whole reference; raises
+        like :meth:`read_reference`.
+        """
+        with np.load(self._reference_path(pattern_id, epoch), allow_pickle=False) as data:
+            grid = data["cdf_grid"]
+            dims = [str(d) for d in data["dims"]]
+        return frozenset(d for d, row in zip(dims, grid, strict=True) if row.max() == row.min())
 
     def read_grouped_reference(self, pattern_id: str, epoch: int | None = None) -> GroupedReference:
         """Load every score reference of a ``score_per_group`` pattern.

@@ -50,18 +50,54 @@
     }
   },
   "explain": {
-    "delta_norm": 2.0069,
+    "delta_norm": 11.18,
     "pattern_id": "customer_pattern",
     "primary_key": "CUST-001",
+    "ratio": 1.24,
     "reliability_flags": {
       "confidence": null,
       "dominant_dim": "products",
-      "dominant_dim_share": 0.5586,
-      "flags": [],
+      "dominant_dim_share": 0.8,
+      "flags": [
+        "single_dim_driven"
+      ],
       "low_confidence_bucket": false,
-      "single_dim_driven": false
+      "single_dim_driven": true
     },
-    "severity": "normal",
-    "theta_norm": 9.0139
+    "repair": {
+      "repair_dims": [
+        {
+          "delta": 10.0,
+          "dim": "products"
+        }
+      ],
+      "repair_size": 1,
+      "residual_norm": 5.0
+    },
+    "severity": "medium",
+    "temporal_slices": 3,
+    "theta_norm": 9.0139,
+    "top_dimensions": [
+      {
+        "delta": 10.0,
+        "dim": "products",
+        "pct_of_total": 80.0
+      },
+      {
+        "delta": 5.0,
+        "dim": "stores",
+        "pct_of_total": 20.0
+      }
+    ],
+    "witness": {
+      "delta_norm": 11.1803,
+      "witness_dims": [
+        {
+          "delta": 10.0,
+          "dim": "products"
+        }
+      ],
+      "witness_size": 1
+    }
   }
 }

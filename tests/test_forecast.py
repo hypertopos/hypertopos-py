@@ -301,7 +301,7 @@ class TestCheckStaleForecast:
 
         ts = dt.now(UTC) - timedelta(days=10)
         forecast = {"reliability": "high", "value": 42}
-        result = check_stale_forecast(ts, forecast)
+        result = check_stale_forecast(ts, forecast, data_end=dt.now(UTC))
         assert result["reliability"] == "high"
         assert "stale_warning" not in result
 
@@ -312,7 +312,83 @@ class TestCheckStaleForecast:
 
         ts = dt.now(UTC) - timedelta(days=200)
         forecast = {"reliability": "high", "value": 42}
-        result = check_stale_forecast(ts, forecast)
+        result = check_stale_forecast(ts, forecast, data_end=dt.now(UTC))
         assert result["reliability"] == "low"
         assert "stale_warning" in result
-        assert "200 days ago" in result["stale_warning"]
+        assert "200 days before the latest data" in result["stale_warning"]
+
+
+class TestStaleForecastAgainstDataEnd:
+    """Staleness is measured against the population's latest data, not the wall clock."""
+
+    def test_historical_data_is_not_stale_when_the_population_ends_there(self) -> None:
+        from datetime import UTC
+        from datetime import datetime as dt
+
+        last = dt(1998, 12, 1, tzinfo=UTC)
+        forecast = {"reliability": "high"}
+        result = check_stale_forecast(last, forecast, data_end=dt(1998, 12, 31, tzinfo=UTC))
+        assert result["reliability"] == "high"
+        assert "stale_warning" not in result
+
+    def test_entity_behind_the_population_is_stale(self) -> None:
+        from datetime import UTC
+        from datetime import datetime as dt
+
+        last = dt(1997, 1, 1, tzinfo=UTC)
+        result = check_stale_forecast(
+            last, {"reliability": "high"}, data_end=dt(1998, 12, 31, tzinfo=UTC)
+        )
+        assert result["reliability"] == "low"
+        assert "before the latest data" in result["stale_warning"]
+
+    def test_unknown_data_end_gives_no_warning(self) -> None:
+        from datetime import UTC
+        from datetime import datetime as dt
+
+        result = check_stale_forecast(
+            dt(1998, 12, 1, tzinfo=UTC), {"reliability": "high"}, data_end=None
+        )
+        assert result == {"reliability": "high"}
+
+
+class TestTemporalDataEnd:
+    def test_latest_window_end_without_recorded_data_end(self) -> None:
+        from datetime import UTC
+        from datetime import datetime as dt
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from hypertopos.navigation.navigator import GDSNavigator
+
+        nav = GDSNavigator.__new__(GDSNavigator)
+        nav._temporal_data_end_cache = {}
+        nav._storage = MagicMock()
+        unrecorded = SimpleNamespace(temporal_data_end=None)
+        nav._storage.read_sphere.return_value = SimpleNamespace(
+            patterns={"p": unrecorded, "q": unrecorded}
+        )
+        nav._storage.read_temporal_centroids.return_value = [
+            {"window_end": dt(1998, 6, 1, tzinfo=UTC)},
+            {"window_end": dt(1999, 3, 1)},
+        ]
+        assert nav._temporal_data_end("p") == dt(1999, 3, 1, tzinfo=UTC)
+        nav._storage.read_temporal_centroids.return_value = None
+        assert nav._temporal_data_end("p") == dt(1999, 3, 1, tzinfo=UTC)  # cached
+        assert nav._temporal_data_end("q") is None
+
+    def test_recorded_last_event_time_is_the_data_end(self) -> None:
+        from datetime import UTC
+        from datetime import datetime as dt
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from hypertopos.navigation.navigator import GDSNavigator
+
+        nav = GDSNavigator.__new__(GDSNavigator)
+        nav._temporal_data_end_cache = {}
+        nav._storage = MagicMock()
+        recorded = SimpleNamespace(temporal_data_end=dt(1999, 1, 15, 8, tzinfo=UTC))
+        nav._storage.read_sphere.return_value = SimpleNamespace(patterns={"p": recorded})
+        nav._storage.read_temporal_centroids.return_value = [{"window_end": dt(1999, 3, 1)}]
+        assert nav._temporal_data_end("p") == dt(1999, 1, 15, 8, tzinfo=UTC)

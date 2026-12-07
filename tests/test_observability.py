@@ -109,6 +109,8 @@ def _make_navigator(sphere=None, geo_stats=None, geo_rows=0, geo_anomalies=0):
     nav._engine = engine
     nav._cache = cache
     nav._manifest = manifest
+    # The mocked storage cannot answer the untracked-dims probe; every dim is tracked.
+    nav._untracked_dims_cache = {(pid, 1): [] for pid in sphere.patterns}
     return nav
 
 

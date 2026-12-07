@@ -49,7 +49,7 @@ def _norms(path) -> dict[str, float]:
 def test_dim_labels_and_width_include_metric_dims(tmp_path):
     _build(tmp_path / "s")
     pattern = GDSReader(str(tmp_path / "s")).read_sphere().patterns["p"]
-    assert pattern.dim_labels == ["_d_y", "t:x", "t:share"]
+    assert pattern.dim_labels == ["y", "t:x", "t:share"]
     assert pattern.delta_dim() == 3
     assert len(pattern.dimension_kinds or []) == 3
 

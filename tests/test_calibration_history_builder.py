@@ -922,10 +922,10 @@ def test_theta_sensitivity_round_trip_on_built_sphere(tiny_sphere_factory, tmp_p
     }
     for p_key, stats in fit.theta_sensitivity.items():
         assert set(stats.keys()) == expected_fields, f"missing fields at {p_key}"
-    # Cheap path → std fields are 0.0
+    # Cheap path → std fields are null (never computed)
     for p in range(90, 100):
-        assert fit.theta_sensitivity[f"p{p}"]["theta_std"] == 0.0
-        assert fit.theta_sensitivity[f"p{p}"]["anomaly_count_std"] == 0.0
+        assert fit.theta_sensitivity[f"p{p}"]["theta_std"] is None
+        assert fit.theta_sensitivity[f"p{p}"]["anomaly_count_std"] is None
     # anomaly_count is monotonically non-increasing in percentile
     counts = [fit.theta_sensitivity[f"p{p}"]["anomaly_count_mean"] for p in range(90, 100)]
     for i in range(len(counts) - 1):

@@ -1,9 +1,14 @@
 [
   {
     "anomaly_rate": 0.05,
-    "anomaly_rate_source": "delta_norm_scan",
     "calibration_health": "good",
     "dim_quality_warnings": [
+      {
+        "advice": "z-score is undefined / explodes; this dim contributes nothing meaningful to delta_norm and silently dilutes other dims' signal. Drop the dim from the pattern, or investigate the data source for missing values / constant column.",
+        "dim_label": "accounts",
+        "reason": "sigma_diag = 1.00e-02 (at or below the scale floor 0.01) and the values do not vary across the population",
+        "type": "dead_dim"
+      },
       {
         "advice": "Top-N anomaly ranking is likely single-dim-driven on this dim. Cross-check by inspecting reliability_flags.single_dim_driven incidence among find_anomalies results. If high, the sphere is effectively a one-dim detector; rebalance by splitting the dim into a saturating component + a tail component, or adding correlated dims that capture independent signal.",
         "dim_label": "amount",
@@ -29,31 +34,11 @@
   },
   {
     "anomaly_rate": 0.025,
-    "anomaly_rate_source": "is_anomaly",
-    "calibration_health": "good",
-    "dim_quality_warnings": [
-      {
-        "advice": "Top-N anomaly ranking is likely single-dim-driven on this dim. Cross-check by inspecting reliability_flags.single_dim_driven incidence among find_anomalies results. If high, the sphere is effectively a one-dim detector; rebalance by splitting the dim into a saturating component + a tail component, or adding correlated dims that capture independent signal.",
-        "dim_label": "amount_sum",
-        "evidence_value": 1.0,
-        "reason": "p99-tail mass share = 1.0000 (dim drives >70% of population tail variance across 4 dims with percentile coverage)",
-        "threshold": 0.7,
-        "type": "dominant_dim_mass"
-      }
-    ],
     "dimension_kinds": "poisson x3, gaussian x1",
     "geometry_mode": "continuous",
     "has_temporal": true,
     "pattern_id": "account_pattern",
     "pattern_type": "anchor",
-    "theta_norm": 3.9372,
-    "theta_sensitivity_summary": {
-      "n_cliffs": 0,
-      "stable_band_from": "p90",
-      "stable_band_length": 10,
-      "stable_band_to": "p99",
-      "theta_at_p95": 3.9372
-    },
     "total_entities": 40
   }
 ]

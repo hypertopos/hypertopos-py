@@ -7,7 +7,7 @@
 Greedy max-K strictly disjoint cover over per-dim contributions to
 ``delta_norm²`` (``delta**2``, the metric behind ``is_anomaly``). Each
 hypothesis is a disjoint set of dim labels whose joint contribution
-clears ``min_contribution_pct``; once a dim is claimed by a hypothesis
+clears ``min_contribution_share``; once a dim is claimed by a hypothesis
 it is removed from the pool, so the Jaccard between any two hypotheses
 is structurally 0 and the post-hoc ``diversity_score`` (mean pairwise
 ``1 - jaccard``) is always 1.0 when at least two hypotheses are
@@ -105,7 +105,7 @@ def test_single_dim_anomaly_returns_one_hypothesis_and_degrades():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=3,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
 
     assert result["n_hypotheses_returned"] == 1
@@ -152,7 +152,7 @@ def test_two_singleton_disjoint_hypotheses():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=2,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
 
     assert result["n_hypotheses_returned"] == 2
@@ -197,7 +197,7 @@ def test_k3_degrades_when_remaining_mass_below_floor():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=3,
-        min_contribution_pct=0.30,
+        min_contribution_share=0.30,
     )
 
     assert result["n_hypotheses_returned"] == 2
@@ -208,7 +208,7 @@ def test_k3_degrades_when_remaining_mass_below_floor():
 
 def test_diverse_explanation_degrades_to_top2_when_floor_unmet():
     """Single-dim-dominates fixture: contributions = [96, 2.5, 0.5,
-    0.5, 0.5] (total 100). At ``min_contribution_pct=0.10`` only dim
+    0.5, 0.5] (total 100). At ``min_contribution_share=0.10`` only dim
     0 individually clears the floor (96 % ≥ 10 %). The remaining
     pool has 4 % of total mass — no second hypothesis can reach
     10 %. Pre-fix the response was a single hypothesis with
@@ -238,7 +238,7 @@ def test_diverse_explanation_degrades_to_top2_when_floor_unmet():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=3,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
 
     assert result["n_hypotheses_returned"] == 2
@@ -292,7 +292,7 @@ def test_n_hypotheses_exceeds_dim_count_caps_silently():
         theta=[3.0] * 4,
     )
     # All dims equally anomalous so the cover can actually fill 4
-    # hypotheses at min_contribution_pct=0.10 (each dim is 25% of
+    # hypotheses at min_contribution_share=0.10 (each dim is 25% of
     # the mass).
     nav = _make_nav(pattern, delta=[2.0, 2.0, 2.0, 2.0])
 
@@ -300,7 +300,7 @@ def test_n_hypotheses_exceeds_dim_count_caps_silently():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=100,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
 
     assert result["n_hypotheses_requested"] == 100
@@ -376,13 +376,13 @@ def test_determinism():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=2,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
     result_b = nav.find_diverse_explanations(
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=2,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
 
     assert result_a["hypotheses"] == result_b["hypotheses"]
@@ -421,7 +421,7 @@ def test_validate_true_calls_simulate_dimension_change_per_hypothesis():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=2,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
         validate=True,
     )
 
@@ -448,7 +448,7 @@ def test_diversity_score_none_when_single_hypothesis():
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=3,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
     )
 
     assert result["n_hypotheses_returned"] == 1
@@ -486,7 +486,7 @@ def test_validation_consistent_with_share(theta):
         "E1",
         pattern_id="test_pattern",
         n_hypotheses=2,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
         validate=True,
     )
 
@@ -534,4 +534,23 @@ def test_explain_top_dimension_agrees_with_simulate_dimension_change():
 
     drop = 1.0 - sim["delta_norm_after"] ** 2 / sim["delta_norm_before"] ** 2
     assert top["dim"] == "rare_count"
-    assert drop == pytest.approx(top["pct_of_total"], abs=1e-4)
+    assert 100 * drop == pytest.approx(top["pct_of_total"], abs=0.05)
+
+
+def test_floor_is_a_share_and_hypotheses_report_percent():
+    """``_pct`` means percent: the floor is a 0-1 share, hypotheses report 0-100."""
+    pattern = _make_pattern(
+        line_ids=["A", "B", "C", "D"],
+        mu=[0.0] * 4,
+        sigma_diag=[1.0] * 4,
+        theta=[3.0] * 4,
+    )
+    nav = _make_nav(pattern, delta=[2.0, 2.0, 2.0, 2.0])
+
+    result = nav.find_diverse_explanations(
+        "E1", pattern_id="test_pattern", n_hypotheses=4, min_contribution_share=0.10
+    )
+
+    assert [h["joint_contribution_pct"] for h in result["hypotheses"]] == [25.0] * 4
+    with pytest.raises(TypeError):
+        nav.find_diverse_explanations("E1", pattern_id="test_pattern", min_contribution_pct=10.0)

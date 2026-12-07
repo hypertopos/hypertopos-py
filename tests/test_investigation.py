@@ -20,7 +20,6 @@ class TestBuildExplanation:
             dim_labels=dim_labels,
             theta_norm=theta_norm,
             delta_norm=float(np.linalg.norm(delta)),
-            conformal_p=0.02,
         )
         assert "witness" in result
         assert "top_dimensions" in result
@@ -31,23 +30,23 @@ class TestBuildExplanation:
         dim_labels = ["a", "b"]
         theta = 2.0
         # ratio = 3.0/2.0 = 1.5 → high (>= 1.5)
-        r1 = build_explanation(np.array([3.0, 0.0]), dim_labels, theta, 3.0, 0.1)
+        r1 = build_explanation(np.array([3.0, 0.0]), dim_labels, theta, 3.0)
         assert r1["severity"] == "high"
 
     def test_severity_extreme(self):
         dim_labels = ["a", "b"]
         theta = 2.0
         # ratio = 6.0/2.0 = 3.0 → extreme (>= 2.5)
-        r2 = build_explanation(np.array([6.0, 0.0]), dim_labels, theta, 6.0, 0.001)
+        r2 = build_explanation(np.array([6.0, 0.0]), dim_labels, theta, 6.0)
         assert r2["severity"] == "extreme"
 
     def test_non_anomaly_returns_normal(self):
-        result = build_explanation(np.array([0.5, 0.5]), ["a", "b"], 3.0, 0.71, 0.8)
+        result = build_explanation(np.array([0.5, 0.5]), ["a", "b"], 3.0, 0.71)
         assert result["severity"] == "normal"
 
-    def test_includes_conformal_p(self):
-        result = build_explanation(np.array([4.0, 0.1]), ["a", "b"], 2.0, 4.0, 0.01)
-        assert result["conformal_p"] == 0.01
+    def test_a_theta_explanation_carries_no_p_value(self):
+        result = build_explanation(np.array([4.0, 0.1]), ["a", "b"], 2.0, 4.0)
+        assert "conformal_p" not in result
 
     def test_includes_reputation_when_provided(self):
         rep = {"alpha": 5, "beta": 10, "reputation": 0.4, "anomaly_tenure": 2}
@@ -82,19 +81,19 @@ class TestBuildExplanation:
             "dim": "rare_count",
             "kind": "poisson",
             "delta": 299.6,
-            "pct_of_total": round(299.6**2 / total, 4),
+            "pct_of_total": round(100 * 299.6**2 / total, 1),
         }
-        assert top[0]["pct_of_total"] == pytest.approx(0.698, abs=1e-3)
+        assert top[0]["pct_of_total"] == pytest.approx(69.8, abs=0.1)
         assert top[1]["delta"] == -197.1
-        assert sum(d["pct_of_total"] for d in top) == pytest.approx(1.0, abs=1e-3)
+        assert sum(d["pct_of_total"] for d in top) == pytest.approx(100.0, abs=0.2)
 
     def test_top_dimensions_without_kinds_has_same_shape(self):
         """No kind tags: same entry shape minus ``kind``; zero-share dims
         are dropped."""
-        result = build_explanation(np.array([4.0, 3.0, 0.0]), ["a", "b", "c"], 2.0, 5.0, 0.01)
+        result = build_explanation(np.array([4.0, 3.0, 0.0]), ["a", "b", "c"], 2.0, 5.0)
         assert result["top_dimensions"] == [
-            {"dim": "a", "delta": 4.0, "pct_of_total": 0.64},
-            {"dim": "b", "delta": 3.0, "pct_of_total": 0.36},
+            {"dim": "a", "delta": 4.0, "pct_of_total": 64.0},
+            {"dim": "b", "delta": 3.0, "pct_of_total": 36.0},
         ]
 
     def test_includes_temporal_slices(self):
@@ -103,7 +102,6 @@ class TestBuildExplanation:
             ["a", "b"],
             2.0,
             4.0,
-            0.01,
             temporal_slices=15,
         )
         assert result["temporal_slices"] == 15

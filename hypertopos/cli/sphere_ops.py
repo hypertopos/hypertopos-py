@@ -170,8 +170,9 @@ def run_sphere_validate(
     ``--strict`` additionally promotes the soft signals already surfaced
     by ``sphere_overview`` to errors:
 
-    - any pattern whose ``calibration_health`` is ``"suspect"`` or
-      ``"poor"`` (``"good"`` is the healthy state).
+    - any pattern whose calibration status is ``"drift"`` or ``"stale"``.
+    - any pattern flagged by θ whose ``calibration_health`` is ``"suspect"``
+      or ``"poor"`` (``"good"`` is the healthy state).
     - any pattern carrying ``dim_quality_warnings``.
 
     Exits 0 when valid (no errors), 1 when invalid. ``--json`` emits a
@@ -213,6 +214,9 @@ def run_sphere_validate(
         overview = nav.sphere_overview()
         for entry in overview:
             pid = entry["pattern_id"]
+            status = nav.calibration_state(pid)["status"]
+            if status in ("drift", "stale"):
+                warnings.append(f"Pattern '{pid}': calibration status is '{status}'")
             cal = entry.get("calibration_health")
             if cal in ("suspect", "poor"):
                 warnings.append(f"Pattern '{pid}': calibration_health is '{cal}'")

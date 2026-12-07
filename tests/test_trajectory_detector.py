@@ -72,7 +72,7 @@ def test_trajectory_detector_is_opt_in_for_combine_anomaly_pvalues(temporal_sphe
         nav = session.navigator()
         default = nav.combine_anomaly_pvalues("acct_pattern")
         explicit = nav.combine_anomaly_pvalues(
-            "acct_pattern", detectors=("delta_norm", "trajectory_continuous")
+            "acct_pattern", detectors=("pattern_score", "trajectory_continuous")
         )
     finally:
         session.close()

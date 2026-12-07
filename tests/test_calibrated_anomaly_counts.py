@@ -80,7 +80,15 @@ def test_aggregate_anomalies_counts_the_stored_flag(flagged: np.ndarray, nav) ->
 def test_sphere_overview_rate_is_the_stored_flag(flagged: np.ndarray, nav) -> None:  # type: ignore[no-untyped-def]
     (entry,) = nav.sphere_overview(PID)
     assert entry["anomaly_rate"] == round(float(flagged.mean()), 4)
-    assert entry["anomaly_rate_source"] == "is_anomaly"
+    assert "theta_norm" not in entry
+    assert "calibration_health" not in entry
+
+
+def test_sphere_overview_has_no_theta_sensitivity_on_a_calibrated_pattern(nav, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # The θ sweep is a diagnostic of a verdict θ does not take here.
+    monkeypatch.setattr(nav, "_build_theta_sensitivity_summary", lambda _pid: {"theta_at_p95": 1.0})
+    (entry,) = nav.sphere_overview(PID)
+    assert "theta_sensitivity_summary" not in entry
 
 
 def test_data_quality_skips_the_theta_ceiling_check(nav) -> None:  # type: ignore[no-untyped-def]
@@ -174,6 +182,8 @@ def test_simulate_dimension_change_rescores_the_calibrated_score(sphere_dir: Pat
     assert far["anomaly_score_after"] > stored["anomaly_score"]
     assert far["conformal_p_before"] == pytest.approx(stored["conformal_p"])
     assert far["top_dimensions_after"][0]["dim"] == DIMS[1]
+    shares = [d["pct_of_total"] for d in far["top_dimensions_after"]]
+    assert shares == sorted(shares, reverse=True) and 0.0 < shares[0] <= 100.0
 
     aliased = nav.simulate_dimension_change(
         key, pattern_id=PID, line_id="accounts", set_dimension={f"_d_{DIMS[1]}": 1e9}
@@ -303,7 +313,7 @@ def test_find_anomalies_dimensions_agree_with_explain(nav) -> None:  # type: ign
         explained = nav.explain_anomaly(poly.primary_key, PID)["top_dimensions"]
         assert poly.reliability_flags["dominant_dim"] == explained[0]["dim"]
         assert poly.anomaly_dimensions[0]["dim"] == explained[0]["dim"]
-        assert sum(d["mahal_share"] for d in poly.anomaly_dimensions) <= 1.0 + 1e-9
+        assert sum(d["pct_of_total"] for d in poly.anomaly_dimensions) <= 100.0 + 0.2
 
 
 def _scored_rows(ref, x, pattern, later):  # type: ignore[no-untyped-def]

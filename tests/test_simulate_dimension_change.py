@@ -404,8 +404,8 @@ def test_multi_dim_override_applies_all():
 
 def test_top_witness_dims_after_sorted_by_abs_delta_desc():
     """Engineer a 4-dim pattern with varying contributions and assert the
-    ordering of ``top_witness_dims_after`` (by |delta| desc) and that
-    contribution_pct sums to ≤100."""
+    ordering of ``top_witness_dims_after`` (by |delta| desc), that a dim
+    under 5 % of the evidence is left out, and that pct_of_total is percent."""
     pattern = _make_pattern(
         line_ids=["A", "B", "C", "D"],
         mu=[0.0, 0.0, 0.0, 0.0],
@@ -416,7 +416,8 @@ def test_top_witness_dims_after_sorted_by_abs_delta_desc():
     nav = _make_nav(pattern, delta=[1.0, 4.0, 2.0, 3.0], is_anomaly=False)
 
     # No-op override (set "A" to its current shape value) so delta_after
-    # equals delta_before. Expected ranking by |delta|: B(4) > D(3) > C(2) > A(1).
+    # equals delta_before. Expected ranking by |delta|: B(4) > D(3) > C(2); A holds
+    # 1/30 of the squared mass, under the 5 % cut.
     result = nav.simulate_dimension_change(
         "E1",
         pattern_id="test_pattern",
@@ -425,12 +426,12 @@ def test_top_witness_dims_after_sorted_by_abs_delta_desc():
         top_n=4,
     )
 
-    ordered_labels = [row["dim_label"] for row in result["top_witness_dims_after"]]
-    assert ordered_labels == ["B", "D", "C", "A"]
+    ordered_labels = [row["dim"] for row in result["top_witness_dims_after"]]
+    assert ordered_labels == ["B", "D", "C"]
     abs_deltas = [abs(row["delta"]) for row in result["top_witness_dims_after"]]
     assert abs_deltas == sorted(abs_deltas, reverse=True)
-    total_pct = sum(row["contribution_pct"] for row in result["top_witness_dims_after"])
-    assert total_pct == pytest.approx(100.0, abs=0.01)
+    total_pct = sum(row["pct_of_total"] for row in result["top_witness_dims_after"])
+    assert total_pct == pytest.approx(100.0 * 29 / 30, abs=0.1)
 
 
 def test_determinism():

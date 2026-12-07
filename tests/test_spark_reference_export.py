@@ -78,6 +78,8 @@ def test_the_calibration_check_works_on_the_export(events, full, reference):
     original = calibration_status(score(events, like=full, dimensions=True), like=full)
     assert status["status"] == original["status"]
     assert status["rows"] == original["rows"]
+    # The export keeps when the calibration was fitted.
+    assert status["calibrated_at"] == original["calibrated_at"] is not None
     assert status["p_distribution"] == pytest.approx(original["p_distribution"])
 
 

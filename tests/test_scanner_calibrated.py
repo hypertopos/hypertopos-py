@@ -110,3 +110,28 @@ def test_borderline_intensity_stays_below_one(session) -> None:  # type: ignore[
     result = scanner.scan("accounts")
     assert result.hits, "fixture must have unflagged entities above the rank cut"
     assert all(h.sources["bl"].anomaly_intensity < 1.0 for h in result.hits)
+
+
+def test_direct_intensity_is_none_without_a_p_value(session, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # A flagged row with no stored p-value has no known intensity: report None,
+    # not 0.0 (which would read as "far below the boundary").
+    real_read = session._reader.read_geometry
+
+    def no_p(*args, **kwargs):  # type: ignore[no-untyped-def]
+        table = real_read(*args, **kwargs)
+        p = pa.nulls(table.num_rows, type=pa.float32())
+        return table.set_column(table.schema.get_field_index("conformal_p"), "conformal_p", p)
+
+    monkeypatch.setattr(session._reader, "read_geometry", no_p)
+    result = _scanner(session).add_source("acct", PID, key_type="direct").scan("accounts")
+    assert result.hits
+    assert all(h.sources["acct"].anomaly_intensity is None for h in result.hits)
+
+
+def test_direct_hit_carries_its_stored_p_value(sphere_dir: Path, session) -> None:  # type: ignore[no-untyped-def]
+    """On a calibrated source the hit's evidence is its stored conformal_p."""
+    rows = _geometry(sphere_dir)
+    result = _scanner(session).add_source("acct", PID, key_type="direct").scan("accounts")
+    assert result.hits
+    for hit in result.hits:
+        assert hit.sources["acct"].conformal_p == pytest.approx(rows[hit.primary_key][1])

@@ -47,10 +47,24 @@ def test_default_order_is_still_by_delta_norm() -> None:
 
 
 def test_score_layer_fields_are_populated() -> None:
-    polys = GDSEngine(None, None).geometry_to_polygons(_geo(), preserve_order=True, pattern_id="p")
+    from types import SimpleNamespace
+
+    calibrated = SimpleNamespace(score_dims=["x", "y"], relations=[])
+    polys = GDSEngine(None, None).geometry_to_polygons(
+        _geo(),
+        preserve_order=True,
+        pattern=calibrated,
+        pattern_id="p",  # type: ignore[arg-type]
+    )
     assert len(polys) == 3
     first, _, last = polys
     assert first.anomaly_score == 0.99 and first.conformal_p == 0.01
     assert first.score_rank_pct == 99.0
     np.testing.assert_allclose(first.score_delta, [2.5, -1.0])
     assert last.score_delta is None
+
+
+def test_a_theta_pattern_polygon_carries_no_p_value() -> None:
+    polys = GDSEngine(None, None).geometry_to_polygons(_geo(), preserve_order=True, pattern_id="p")
+    assert all(p.conformal_p is None for p in polys)
+    assert polys[0].score_rank_pct == 99.0

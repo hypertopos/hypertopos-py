@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -150,6 +151,19 @@ def test_sphere_labels_are_the_catalogue_names(entity_df, plan, tmp_path):
     build_sphere(table, _calibration(table, plan), str(tmp_path / "s"))
     pattern = GDSReader(str(tmp_path / "s")).read_sphere().patterns[PATTERN_ID]
     assert pattern.dim_labels == [f"t:{d.name}" for d in plan.dims]
+
+
+def test_sphere_calibration_epoch_is_the_fit_time(entity_df, plan, tmp_path):
+    from hypertopos.sphere import HyperSphere
+
+    table = collect_entities(entity_df)
+    calibration = _calibration(table, plan)
+    calibration = dataclasses.replace(calibration, calibrated_at=datetime(2026, 1, 2, tzinfo=UTC))
+    build_sphere(table, calibration, str(tmp_path / "s"))
+    nav = HyperSphere.open(str(tmp_path / "s")).session("t").navigator()
+    assert nav.calibration_state(PATTERN_ID)["calibrated_at"] == "2026-01-02T00:00:00+00:00"
+    fit = GDSReader(str(tmp_path / "s")).read_calibration_fit(PATTERN_ID)
+    assert fit.last_calibrated_at == calibration.calibrated_at
 
 
 def test_group_by_builds_one_population_per_group(entity_df, plan, tmp_path):

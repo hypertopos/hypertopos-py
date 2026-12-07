@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from hypertopos.engine.verdict import (
+    DIMENSION_SHARE_CUT_PCT,
+    at_or_above_theta,
+    dimension_entries,
+)
 from hypertopos.model.objects import Edge, Polygon, Solid, SolidSlice
 from hypertopos.model.sphere import (
     CalibrationFit,
@@ -20,8 +25,6 @@ from hypertopos.navigation.navigator import GDSNavigationError
 from hypertopos.utils.arrow import delta_matrix_from_arrow
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from hypertopos.model.manifest import Manifest
     from hypertopos.model.sphere import DimPairLeadLag, LeadLagReport, Pattern, RelationDef
     from hypertopos.storage.cache import GDSCache
@@ -133,27 +136,11 @@ class GDSEngine:
             edges=edges,
             last_refresh_at=row["last_refresh_at"],
             updated_at=row["updated_at"],
-            **_score_fields(row),
+            **_score_fields(row, bool(pattern.score_dims)),
         )
-        if pattern.edge_max is None and not pattern.dim_block_names:
-            # Discrete mode: recompute delta from edges + prop_fill (prop values may have changed).
-            # Dimension blocks are not edges, so a pattern with blocks keeps its stored delta.
-            prop_fill: np.ndarray | None = None
-            if pattern.prop_columns:
-                entity_line_id = sphere.entity_line(pattern_id)
-                if entity_line_id:
-                    line_ver = manifest.line_versions.get(entity_line_id, 1)
-                    pts = self._storage.read_points(
-                        entity_line_id, line_ver, primary_key=primary_key
-                    )
-                    prop_fill = self._prop_fill_vector(pts, pattern.prop_columns)
-            polygon.delta = self.compute_delta(polygon, pattern, prop_fill=prop_fill)
-            polygon.delta_norm = float(np.linalg.norm(polygon.delta))
-            theta_norm = float(np.linalg.norm(pattern.theta))
-            polygon.is_anomaly = theta_norm > 0.0 and polygon.delta_norm >= theta_norm
-        # Continuous mode (edge_max set): stored delta is ground truth.
-        # _polygon_to_shape_vector yields alive_count=1 for every entity (single edge,
-        # point_key="") — recomputation would produce identical delta for all entities.
+        # The stored delta, delta_norm and is_anomaly are the evidence the
+        # verdict was decided on (against the row's own group or component
+        # statistics on such patterns); they are not recomputed at read time.
 
         self._cache.put_polygon(polygon, snapshot_id)
         return polygon
@@ -389,24 +376,22 @@ class GDSEngine:
         return alive_a & alive_b
 
     def classify_anomalies(self, polygons: list[Polygon], pattern: Pattern) -> list[dict[str, Any]]:
-        # Group by label: a rounded continuous delta is unique per entity, so
-        # grouping by it gave one "cluster" per anomaly.
-        names = cluster_dim_names(pattern)
-        clusters: dict[str, list[tuple[Polygon, np.ndarray]]] = {}
-        for p in polygons:
-            if not p.is_anomaly:
-                continue
-            rounded = np.round(p.delta, 1)
-            clusters.setdefault(cluster_label(rounded.tolist(), names), []).append((p, rounded))
-        return [
-            {
-                "delta": np.round(np.mean([r for _, r in members], axis=0), 1).tolist(),
-                "label": label,
-                "count": len(members),
-                "examples": [p.primary_key for p, _ in members[:3]],
-            }
-            for label, members in sorted(clusters.items(), key=lambda x: -len(x[1]))
-        ]
+        """Group anomalous polygons by their signed largest coordinate.
+
+        On a calibrated pattern the coordinates are the stored ``score_delta``
+        over ``score_dims`` (what decided the verdict); otherwise the raw
+        ``delta`` over the pattern's dims.
+        """
+        anomalous = [p for p in polygons if p.is_anomaly]
+        if not anomalous:
+            return []
+        if pattern.score_dims and all(p.score_delta is not None for p in anomalous):
+            names = list(pattern.score_dims)
+            matrix = np.stack([np.asarray(p.score_delta) for p in anomalous])
+        else:
+            names = cluster_dim_names(pattern)
+            matrix = np.stack([np.asarray(p.delta) for p in anomalous])
+        return driver_clusters(matrix, names, [p.primary_key for p in anomalous])
 
     def count_inside_alias(self, alias: Any, geo: Any) -> int:
         """Count entities geometrically inside the alias segment (signed_dist > 0).
@@ -1049,6 +1034,7 @@ class GDSEngine:
 
         has_edges_col = "edges" in geo.schema.names
         has_entity_keys_col = "entity_keys" in geo.schema.names
+        calibrated = bool(getattr(pattern, "score_dims", None))
         relations = pattern.relations if pattern else []
 
         results: list[Polygon] = []
@@ -1093,7 +1079,7 @@ class GDSEngine:
                     edges=edges,
                     last_refresh_at=row["last_refresh_at"],
                     updated_at=row["updated_at"],
-                    **_score_fields(row),
+                    **_score_fields(row, calibrated),
                     bregman_divergence=(
                         None
                         if row.get("bregman_divergence") is None
@@ -1125,26 +1111,17 @@ class GDSEngine:
     ) -> list[dict[str, Any]]:
         """Top-N dimensions by squared contribution to delta_norm.
 
-        Returns list of ``{dim, label, delta, contribution_pct}`` sorted by
-        contribution descending.  Dimensions contributing < 5 % are excluded.
+        Returns ``{dim, delta, pct_of_total}`` per dimension (see
+        :func:`hypertopos.engine.verdict.dimension_entries`), largest share of
+        ``delta_norm**2`` first; dimensions under 5 % are left out.
         """
-        delta_arr = np.array(delta, dtype=np.float32)
+        delta_arr = np.array(delta, dtype=np.float64)
         sq = delta_arr**2
         total = sq.sum()
         if total < 1e-10:
             return []
-        contributions = sq / total * 100
-        top_idx = np.argsort(contributions)[::-1][:top_n]
-        return [
-            {
-                "dim": int(i),
-                "label": dim_labels[i] if i < len(dim_labels) else f"dim_{i}",
-                "delta": round(float(delta_arr[i]), 4),
-                "contribution_pct": round(float(contributions[i]), 1),
-            }
-            for i in top_idx
-            if contributions[i] > 5.0
-        ]
+        names = [dim_labels[i] if i < len(dim_labels) else f"dim_{i}" for i in range(len(sq))]
+        return dimension_entries(names, delta_arr, sq / total * 100, value_key="delta", top_n=top_n)
 
     @staticmethod
     def witness_jaccard(set_a: set[str], set_b: set[str]) -> float:
@@ -1237,11 +1214,12 @@ class GDSEngine:
     ) -> dict[str, Any]:
         """Minimal subset of dimensions that certifies the anomaly.
 
-        Greedy: add dimensions in order of |delta[d]|^2 until partial norm > theta_norm.
+        Greedy: add dimensions in order of |delta[d]|^2 until partial norm >= theta_norm
+        (the builder flags ``delta_norm >= theta_norm``).
         """
         delta = np.asarray(delta, dtype=np.float64)
         delta_norm = float(np.linalg.norm(delta))
-        if delta_norm <= theta_norm or theta_norm <= 0:
+        if not at_or_above_theta(delta_norm, theta_norm):
             return {"witness_size": 0, "witness_dims": [], "delta_norm": round(delta_norm, 4)}
         sq = delta**2
         order = np.argsort(sq)[::-1]
@@ -1252,7 +1230,7 @@ class GDSEngine:
         for i in range(k):
             idx = int(order[i])
             label = dim_labels[idx] if idx < len(dim_labels) else f"dim_{idx}"
-            dims.append({"dim": idx, "label": label, "delta_value": round(float(delta[idx]), 4)})
+            dims.append({"dim": label, "delta": round(float(delta[idx]), 4)})
         return {
             "witness_size": k,
             "witness_dims": dims,
@@ -1271,7 +1249,7 @@ class GDSEngine:
         """
         delta = np.asarray(delta, dtype=np.float64)
         delta_norm = float(np.linalg.norm(delta))
-        if delta_norm <= theta_norm:
+        if not at_or_above_theta(delta_norm, theta_norm):
             return {"repair_size": 0, "repair_dims": [], "residual_norm": round(delta_norm, 4)}
         sq = delta**2
         order = np.argsort(sq)[::-1]
@@ -1288,7 +1266,7 @@ class GDSEngine:
         for i in range(k):
             idx = int(order[i])
             label = dim_labels[idx] if idx < len(dim_labels) else f"dim_{idx}"
-            dims.append({"dim": idx, "label": label, "delta_value": round(float(delta[idx]), 4)})
+            dims.append({"dim": label, "delta": round(float(delta[idx]), 4)})
         residual_norm = float(np.sqrt(max(0.0, total_sq - removed_sq)))
         return {
             "repair_size": k,
@@ -1340,28 +1318,66 @@ def cluster_dim_names(pattern: Pattern) -> list[str]:
     return names
 
 
-def cluster_label(delta_key: Sequence[float], names: list[str]) -> str:
-    """Label a rounded delta by its top-3 elevated and missing dimensions."""
-    dims = sorted(
-        [
-            (names[i] if i < len(names) else f"dim_{i}", v)
-            for i, v in enumerate(delta_key)
-            if abs(v) > 0.05
-        ],
-        key=lambda x: -abs(x[1]),
-    )
-    elevated = [name for name, v in dims if v > 0]
-    missing = [name for name, v in dims if v < 0]
-    groups = [("elevated", elevated), ("missing", missing)]
-    # Put the dominant-sign group first (determined by the top driver)
-    if dims and dims[0][1] < 0:
-        groups.reverse()
-    parts = [f"{tag}: {', '.join(group[:3])}" for tag, group in groups if group]
-    return "; ".join(parts) if parts else "no deviation"
+def driver_groups(matrix: np.ndarray, names: list[str]) -> dict[str, list[int]]:
+    """Group rows by their signed largest coordinate: ``"elevated: X"`` / ``"missing: X"``."""
+    groups: dict[str, list[int]] = {}
+    if matrix.size == 0:
+        return groups
+    top = np.argmax(np.abs(matrix), axis=1)
+    for i, j in enumerate(top):
+        value = float(matrix[i, j])
+        if value == 0.0:
+            label = "no deviation"
+        else:
+            label = f"{'elevated' if value > 0 else 'missing'}: {names[j]}"
+        groups.setdefault(label, []).append(i)
+    return groups
 
 
-def _score_fields(row: dict[str, Any]) -> dict[str, Any]:
-    """Polygon score-layer fields of a geometry row (None where a column is absent)."""
+def driver_clusters(matrix: np.ndarray, names: list[str], keys: list[str]) -> list[dict[str, Any]]:
+    """Anomaly clusters by driving dimension, largest first.
+
+    Each cluster: ``label``, ``count``, ``driver_mean`` (mean value of the
+    driving dimension over its rows) and up to three ``examples``.
+    """
+    top = np.argmax(np.abs(matrix), axis=1) if matrix.size else np.zeros(0, dtype=np.intp)
+    out = [
+        {
+            "label": label,
+            "count": len(rows),
+            "driver_mean": round(float(matrix[rows, top[rows[0]]].mean()), 2),
+            "examples": [str(keys[i]) for i in rows[:3]],
+        }
+        for label, rows in driver_groups(matrix, names).items()
+    ]
+    return sorted(out, key=lambda c: -c["count"])
+
+
+def driver_shares(matrix: np.ndarray, names: list[str]) -> list[dict[str, Any]]:
+    """``{dim, pct_of_total}``: each dimension's share (percent) of the squared
+    coordinates summed over every row, largest first; shares under
+    ``DIMENSION_SHARE_CUT_PCT`` are left out."""
+    if matrix.size == 0:
+        return []
+    sq = (matrix.astype(np.float64) ** 2).sum(axis=0)
+    total = float(sq.sum())
+    if total <= 1e-10:
+        return []
+    pct = sq / total * 100
+    return [
+        {"dim": names[i], "pct_of_total": round(float(pct[i]), 1)}
+        for i in np.argsort(-pct, kind="stable")
+        if pct[i] >= DIMENSION_SHARE_CUT_PCT
+    ]
+
+
+def _score_fields(row: dict[str, Any], calibrated: bool) -> dict[str, Any]:
+    """Polygon score-layer fields of a geometry row (None where a column is absent).
+
+    ``conformal_p`` only on a calibrated pattern: a θ pattern's stored value is
+    the row's in-sample tail fraction of ``delta_norm``, not the p-value its
+    verdict was decided on.
+    """
 
     def _float(name: str) -> float | None:
         value = row.get(name)
@@ -1371,7 +1387,7 @@ def _score_fields(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "score_rank_pct": _float("score_rank_pct"),
         "anomaly_score": _float("anomaly_score"),
-        "conformal_p": _float("conformal_p"),
+        "conformal_p": _float("conformal_p") if calibrated else None,
         "score_delta": None if score_delta is None else np.asarray(score_delta, dtype=np.float32),
         "score_group": row.get("score_group"),
     }
@@ -1410,6 +1426,23 @@ def active_window_rows(shapes: np.ndarray, group_starts: np.ndarray) -> np.ndarr
     active = ((shapes != 0) & np.repeat(varying, counts, axis=0)).any(axis=1)
     keep_all = np.repeat(~varying.any(axis=1), counts)
     out: np.ndarray = active | keep_all
+    return out
+
+
+def tracked_slice_dims(shapes: np.ndarray, group_starts: np.ndarray) -> np.ndarray:
+    """Which slice dims change over time for at least one entity.
+
+    ``shapes`` is ``(N, w)`` raw shape snapshots, each entity's slices one contiguous
+    group starting at ``group_starts``. A dim the build broadcasts (static columns,
+    properties) or leaves at zero (inter-event times, graph algorithms) never varies
+    within an entity and is reported ``False``.
+    """
+    if len(shapes) == 0:
+        return np.zeros(shapes.shape[1] if shapes.ndim == 2 else 0, dtype=bool)
+    spread = np.maximum.reduceat(shapes, group_starts, axis=0) - np.minimum.reduceat(
+        shapes, group_starts, axis=0
+    )
+    out: np.ndarray = np.asarray((spread > 0).any(axis=0))
     return out
 
 

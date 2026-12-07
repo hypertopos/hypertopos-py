@@ -135,3 +135,12 @@ def test_compare_branches_has_no_single_threshold(tmp_path: Path) -> None:
     assert report.theta_from is None and report.theta_to is None
     assert report.flipped_in == report.flipped_out == 0
     assert report.jaccard == 1.0
+
+
+def test_calibration_state_names_the_group_reference(sphere: Path) -> None:
+    nav = _navigator(sphere)
+    grouped = nav._storage.read_grouped_reference(PID)
+    state = nav.calibration_state(PID)
+    assert state["scope"] == "group"
+    assert state["guarantee"] == "marginal"
+    assert state["n_ref"] == min(int(r.n_fitted) for r in grouped.groups.values())

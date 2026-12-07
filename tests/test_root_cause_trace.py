@@ -13,6 +13,7 @@ import pyarrow as pa
 import pytest
 
 from hypertopos.engine.adjacency import AdjacencyIndex
+from hypertopos.engine.verdict import SEVERITIES
 from hypertopos.navigation.navigator import (
     GDSNavigator,
     RootCauseNode,
@@ -120,7 +121,7 @@ class TestTraceRootCauseUnit:
             return {
                 "severity": "critical",
                 "top_dimensions": [
-                    {"label": "amount_std", "z_score": 4.2, "contribution": 0.7},
+                    {"dim": "amount_std", "z_score": 4.2, "contribution": 0.7},
                 ],
                 "primary_key": pk,
                 "pattern_id": pid,
@@ -180,7 +181,7 @@ class TestTraceRootCauseUnit:
             return {
                 "severity": "critical",
                 "top_dimensions": [
-                    {"label": "amount_std", "z_score": 4.2, "contribution": 0.7},
+                    {"dim": "amount_std", "z_score": 4.2, "contribution": 0.7},
                 ],
                 "primary_key": pk,
                 "pattern_id": pid,
@@ -208,7 +209,7 @@ class TestTraceRootCauseUnit:
             return {
                 "severity": "critical",
                 "top_dimensions": [
-                    {"label": "amount_std", "z_score": 4.2, "contribution": 0.7},
+                    {"dim": "amount_std", "z_score": 4.2, "contribution": 0.7},
                 ],
                 "primary_key": pk,
                 "pattern_id": pid,
@@ -275,7 +276,7 @@ class TestTraceRootCauseRecursion:
             return {
                 "severity": "critical",
                 "top_dimensions": [
-                    {"label": "amount_std", "z_score": 4.2, "contribution": 0.7},
+                    {"dim": "amount_std", "z_score": 4.2, "contribution": 0.7},
                 ],
                 "primary_key": pk,
                 "pattern_id": pid,
@@ -328,7 +329,7 @@ class TestTraceRootCauseRecursion:
         def fake_explain(self, pk, pid):
             return {
                 "severity": "critical",
-                "top_dimensions": [{"label": "amount_std", "z_score": 4.2, "contribution": 0.7}],
+                "top_dimensions": [{"dim": "amount_std", "z_score": 4.2, "contribution": 0.7}],
                 "primary_key": pk,
                 "pattern_id": pid,
                 "delta_norm": 6.3,
@@ -370,7 +371,7 @@ class TestTraceRootCauseRecursion:
         def fake_explain(self, pk, pid):
             return {
                 "severity": "critical",
-                "top_dimensions": [{"label": "x", "z_score": 5.0, "contribution": 0.8}],
+                "top_dimensions": [{"dim": "x", "z_score": 5.0, "contribution": 0.8}],
                 "primary_key": pk,
                 "pattern_id": pid,
                 "delta_norm": 6.0,
@@ -408,7 +409,7 @@ class TestTraceRootCauseRecursion:
             return {
                 "severity": "critical",
                 "top_dimensions": [
-                    {"label": "amount_std", "z_score": 4.2, "contribution": 0.7},
+                    {"dim": "amount_std", "z_score": 4.2, "contribution": 0.7},
                 ],
                 "primary_key": pk,
                 "pattern_id": pid,
@@ -445,7 +446,7 @@ class TestTraceRootCauseRecursion:
             return {
                 "severity": "critical",
                 "top_dimensions": [
-                    {"label": "amount_std", "z_score": 4.2, "contribution": 0.7},
+                    {"dim": "amount_std", "z_score": 4.2, "contribution": 0.7},
                 ],
                 "primary_key": pk,
                 "pattern_id": pid,
@@ -534,7 +535,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "critical",
-                "top_dimensions": [{"label": "amount_std"}],
+                "top_dimensions": [{"dim": "amount_std"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -586,7 +587,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "critical",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -634,12 +635,12 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
         )
-        # contagion 0.8 → critical (new scale); previously was "high"
+        # contagion 0.8 → extreme on the one severity scale
         monkeypatch.setattr(
             GDSNavigator,
             "contagion_score",
@@ -663,11 +664,9 @@ class TestTraceRootCauseQualityFixes:
         result = nav.trace_root_cause("ACC-1", "test_pattern", max_depth=1)
         severities = {c["severity"] for c in result["root"]["children"]}
         # All severities are from the unified vocabulary
-        allowed = {"normal", "low", "moderate", "high", "critical", "extreme"}
-        assert severities <= allowed
-        # Specifically: contagion 0.8 maps to "critical" in the unified scale
+        assert severities <= set(SEVERITIES)
         cont = [c for c in result["root"]["children"] if c["role"] == "neighbor_contamination"]
-        assert cont and cont[0]["severity"] == "critical"
+        assert cont and cont[0]["severity"] == "extreme"
 
     def test_priority_ordering_keeps_strongest(self, monkeypatch):
         """When more candidates exist than max_branches, the highest-severity ones win
@@ -680,7 +679,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -730,7 +729,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -765,7 +764,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -815,7 +814,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -869,7 +868,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -947,7 +946,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -979,7 +978,7 @@ class TestTraceRootCauseQualityFixes:
         nav.trace_root_cause("ACC-1", "test_pattern", max_depth=1)
         assert calls["hub"] == 2
 
-    def test_severity_medium_mapped_to_moderate(self, monkeypatch):
+    def test_severity_medium_stays_medium(self, monkeypatch):
         """Legacy explain_anomaly 'medium' is mapped into the unified 'moderate' bucket."""
         nav = self._make_nav()
         self._stub_companion(monkeypatch)
@@ -988,8 +987,8 @@ class TestTraceRootCauseQualityFixes:
             GDSNavigator,
             "explain_anomaly",
             lambda self, pk, pid: {
-                "severity": "medium",  # legacy scale
-                "top_dimensions": [{"label": "x"}],
+                "severity": "medium",
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1010,7 +1009,7 @@ class TestTraceRootCauseQualityFixes:
         monkeypatch.setattr(GDSNavigator, "π7_attract_hub", lambda self, pid, top_n=10, **kw: [])
 
         result = nav.trace_root_cause("ACC-1", "test_pattern", max_depth=1)
-        assert result["root"]["severity"] == "moderate"
+        assert result["root"]["severity"] == "medium"
 
     def test_edge_counterparty_top_n_expands_multiple(self, monkeypatch):
         """edge_counterparty_top_n allows expanding more than one anomalous cp per node."""
@@ -1022,7 +1021,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1072,7 +1071,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1138,7 +1137,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1166,7 +1165,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1187,7 +1186,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1239,7 +1238,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1289,7 +1288,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1394,8 +1393,7 @@ class TestTraceRootCauseQualityFixes:
 
             def _check_roles(node: dict) -> None:
                 assert node["role"] in valid_roles
-                valid_severity = {"normal", "low", "moderate", "high", "critical", "extreme"}
-                assert node["severity"] in valid_severity
+                assert node["severity"] in SEVERITIES
                 for c in node["children"]:
                     _check_roles(c)
 
@@ -1410,7 +1408,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "amount_out_std"}],
+                "top_dimensions": [{"dim": "amount_out_std"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1470,7 +1468,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "amount_out_std"}],
+                "top_dimensions": [{"dim": "amount_out_std"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1554,7 +1552,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },
@@ -1620,7 +1618,7 @@ class TestTraceRootCauseQualityFixes:
             "explain_anomaly",
             lambda self, pk, pid: {
                 "severity": "extreme",
-                "top_dimensions": [{"label": "x"}],
+                "top_dimensions": [{"dim": "x"}],
                 "delta_norm": 5.0,
                 "conformal_p": 1e-5,
             },

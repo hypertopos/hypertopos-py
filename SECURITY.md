@@ -1,21 +1,21 @@
 # Security
 
-## Current version: 0.13.1
+## Current version: 0.14.0
 
 hypertopos runs locally. No network services, no auth layer, no multi-tenancy.
 
 ## What to watch for
 
 - **Sphere paths** — `HyperSphere.open(path)` reads from the local filesystem. Don't point it at user-controlled paths without validation.
-- **MCP server** — communicates over stdio. Not designed for network exposure.
-- **SQL injection protection** — `lance_sql_agg` validates user-controlled SQL inputs. Filter values are escaped (doubles single quotes, rejects backslash and ASCII control chars). Column identifiers are validated against `^[A-Za-z_][A-Za-z0-9_]*$`.
+- **MCP server** — `hypertopos-mcp` talks over stdio or a loopback-only HTTP transport with no authentication. Not designed for network exposure; see the [hypertopos-mcp SECURITY.md](https://github.com/hypertopos/hypertopos-mcp/blob/main/SECURITY.md).
+- **Query filters** — aggregation filters are built as typed expressions, not SQL text, and the metric, property and pivot column names they take must match `^[A-Za-z_][A-Za-z0-9_]*$`. `read_points` filters are typed expressions too, so their column names and values are never parsed as SQL. Key lookups quote keys as SQL strings with single quotes doubled.
 
 ## Supported Versions
 
 | Version | Supported |
 |---|---|
-| Latest 0.13.x | Yes |
-| < 0.13 | No |
+| Latest 0.14.x | Yes |
+| < 0.14 | No |
 
 ## Reporting
 

@@ -7,35 +7,43 @@
     }
   },
   "bits": 4.3576,
-  "conformal_p": 0.04878,
+  "conformal_p": 0.04878048599,
   "delta_norm": 0.8962,
   "pattern_id": "account_pattern",
   "primary_key": "A032",
+  "reliability_flags": {
+    "dominant_dim": "amount_sum",
+    "dominant_dim_share": 0.7917,
+    "flags": [
+      "single_dim_driven"
+    ],
+    "single_dim_driven": true
+  },
   "severity": "low",
   "temporal_slices": 7,
   "top_dimensions": [
     {
       "bits": 3.4498,
       "dim": "amount_sum",
-      "pct_of_total": 0.7917,
+      "pct_of_total": 79.2,
       "z": -3.6684
     },
     {
       "bits": 0.6211,
       "dim": "burst_7d",
-      "pct_of_total": 0.1425,
+      "pct_of_total": 14.3,
       "z": 0.5441
     },
     {
       "bits": 0.205,
       "dim": "n_cpty",
-      "pct_of_total": 0.0471,
+      "pct_of_total": 4.7,
       "z": 0.6847
     },
     {
       "bits": 0.0816,
       "dim": "tx_count",
-      "pct_of_total": 0.0187,
+      "pct_of_total": 1.9,
       "z": -0.1286
     }
   ]

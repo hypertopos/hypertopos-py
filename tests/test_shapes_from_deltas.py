@@ -144,4 +144,4 @@ def test_attribution_on_weighted_pattern_is_share_of_stored_delta_sq() -> None:
     got = {d["dim"]: d["pct_of_total"] for d in expl["top_dimensions"]}
     expected = dict(zip(p.dim_labels, shares, strict=True))
     for label, value in got.items():
-        np.testing.assert_allclose(value, expected[label], atol=1e-4)
+        np.testing.assert_allclose(value, 100 * expected[label], atol=0.05)

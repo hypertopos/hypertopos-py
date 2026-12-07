@@ -607,6 +607,8 @@ def _make_pattern_mock(
     pattern.prop_columns = []
     pattern.dimension_weights = None
     pattern.score_dims = None  # scored by delta_norm, not the calibrated score
+    pattern.group_stats = None  # one population θ
+    pattern.gmm_components = None
     return pattern
 
 

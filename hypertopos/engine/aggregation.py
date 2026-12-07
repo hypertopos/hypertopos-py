@@ -1044,8 +1044,10 @@ def aggregate(
                 )
             if cd_target_line == gbl_edge:
                 raise RuntimeError(
-                    f"count_distinct target '{cd_target_line}' is the same as group_by_line — "
-                    "counting distinct X per X is not meaningful."
+                    f"count_distinct target '{cd_target_line}' is the same as group_by_line. "
+                    f"To count '{cd_target_line}' entities per property value, use "
+                    "group_by_property with distinct=True (entities with at least one event), "
+                    "or get_line_profile for every entity of the line."
                 )
             pat = s.patterns[event_pattern_id]
             target_in_pattern = any(r.line_id == cd_target_line for r in pat.relations)

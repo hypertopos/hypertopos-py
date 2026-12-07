@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
@@ -177,10 +177,17 @@ class RelationDef:
     role: str | None = None
 
 
-def relation_dim_labels(relations: Sequence[Any]) -> list[str]:
+DERIVED_DIM_PREFIX = "_d_"
+"""Line id prefix of a dimension the builder derives from events."""
+
+
+def relation_dim_labels(relations: Sequence[Any], reserved: Collection[str] = ()) -> list[str]:
     """Dim labels of a pattern's relations: the semantics ``display_name``
     when set, else the declared ``role`` when several relations point at the
-    same line (e.g. sender / receiver accounts), else the line id."""
+    same line (e.g. sender / receiver accounts), else the line id; a derived
+    dimension's line id (``_d_<name>``) labels it by its bare name, the name
+    ``score_dims`` uses, unless another relation's line id or a ``reserved``
+    label (the pattern's other dimensions) is that name."""
     counts: dict[str, int] = {}
     for r in relations:
         counts[r.line_id] = counts.get(r.line_id, 0) + 1
@@ -192,8 +199,18 @@ def relation_dim_labels(relations: Sequence[Any]) -> list[str]:
         elif role and counts[r.line_id] > 1:
             labels.append(role)
         else:
-            labels.append(r.line_id)
+            labels.append(_bare_dim_name(r.line_id, counts, reserved))
     return labels
+
+
+def _bare_dim_name(line_id: str, line_ids: Mapping[str, int], reserved: Collection[str]) -> str:
+    """A derived dimension line's bare name, or ``line_id`` when it is not
+    derived or another dimension already has that name."""
+    if line_id.startswith(DERIVED_DIM_PREFIX):
+        bare = line_id[len(DERIVED_DIM_PREFIX) :]
+        if bare not in line_ids and bare not in reserved:
+            return bare
+    return line_id
 
 
 @dataclass
@@ -353,8 +370,14 @@ class Pattern:
     reference_epoch: int | None = None
     # One score reference per ``group_by_property`` group (pooled below the
     # reference size); each row's reference key is in the ``score_group``
-    # geometry column.
+    # geometry column (which holds the mixture component index on patterns
+    # with ``gmm_n_components``).
     score_per_group: bool = False
+    # Time of the last event the temporal windows were built from. The last
+    # window usually runs past it and then covers only part of its span.
+    # ``None`` on patterns without temporal data and on spheres built before
+    # it was recorded.
+    temporal_data_end: datetime | None = None
 
     def delta_dim(self) -> int:
         base = (
@@ -401,13 +424,12 @@ class Pattern:
         ``edge_dim_names`` block is populated on event patterns that declared
         ``edge_dimensions:`` in sphere.yaml; empty otherwise.
         """
-        labels = relation_dim_labels(self.relations)
-        labels.extend(ed.display_name or ed.column for ed in self.event_dimensions)
-        labels.extend(self.edge_dim_names)
-        labels.extend(self.prop_columns)
-        labels.extend(self._edge_dim_aggregation_names())
-        labels.extend(self.dim_block_names)
-        return labels
+        rest = [ed.display_name or ed.column for ed in self.event_dimensions]
+        rest.extend(self.edge_dim_names)
+        rest.extend(self.prop_columns)
+        rest.extend(self._edge_dim_aggregation_names())
+        rest.extend(self.dim_block_names)
+        return relation_dim_labels(self.relations, reserved=set(rest)) + rest
 
     @property
     def max_hub_score(self) -> float | None:
@@ -455,6 +477,9 @@ class Pattern:
         for j, agg_label in enumerate(self._edge_dim_aggregation_names()):
             if agg_label == dim_name:
                 return k3 + j
+        for i, rel in enumerate(self.relations):
+            if rel.line_id == DERIVED_DIM_PREFIX + dim_name:
+                return i
         available = (
             [
                 rel.line_id + (f" ({rel.display_name})" if rel.display_name else "")
@@ -659,7 +684,7 @@ class CalibrationFit:
     computed_at: datetime
     last_calibrated_at: datetime
     edge_dim_thresholds: dict[str, float] | None = None
-    theta_sensitivity: dict[str, dict[str, float]] | None = None
+    theta_sensitivity: dict[str, dict[str, float | None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -770,8 +795,9 @@ class ThetaSensitivityReport:
     `theta_sensitivity` mirrors the dict on `CalibrationFit`. Each
     `p<percentile>` entry has `theta_mean`, `theta_std`,
     `anomaly_count_mean`, `anomaly_count_std`, `anomaly_rate`. The
-    `theta_std` / `anomaly_count_std` fields are 0.0 when the field
-    was populated via the cheap build-time path (default).
+    `theta_std` / `anomaly_count_std` fields are None when the field
+    was populated via the cheap build-time path (default): no bootstrap
+    ran, so the spread was never computed.
 
     `stable_band` and `cliffs` are derived from
     `theta_sensitivity` by `derive_stable_band_and_cliffs` using
@@ -785,7 +811,7 @@ class ThetaSensitivityReport:
     pattern_id: str
     calibration_epoch: int
     population_size: int
-    theta_sensitivity: dict[str, dict[str, float]]
+    theta_sensitivity: dict[str, dict[str, float | None]]
     stable_band: dict[str, object]
     cliffs: list[dict[str, object]]
     n_cliffs: int

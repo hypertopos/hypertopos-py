@@ -1635,3 +1635,20 @@ def test_iet_aggregates_match_a_per_entity_reference(agg):
     if agg == "std":
         constant = [i for i in range(len(anchors) - 1) if i % 5 == 0]
         assert (values[constant] == 0.0).all()
+
+
+def test_alias_cutting_plane_takes_a_derived_dimension_by_its_bare_name(tmp_path):
+    builder = _make_builder(tmp_path)
+    builder.add_derived_dimension(
+        "accounts", "transactions", "from_account", "count", None, "tx_out_count"
+    )
+    builder.add_pattern("account_pattern", "anchor", "accounts", relations=[])
+    builder.add_alias(
+        "busy",
+        base_pattern_id="account_pattern",
+        cutting_plane_dimension="tx_out_count",
+        cutting_plane_threshold=0.0,
+    )
+    builder.build()
+    sphere_json = json.loads((tmp_path / "sphere" / "_gds_meta" / "sphere.json").read_text())
+    assert sphere_json["aliases"]["busy"]["filter"]["cutting_plane"]["normal"] == [1.0]

@@ -17,14 +17,27 @@ from pyspark.sql import DataFrame
 
 from hypertopos.engine import drift_stats as ds
 from hypertopos.engine.robust import Reference
+from hypertopos.engine.verdict import (
+    CALIBRATION_STATUSES,
+    GUARANTEES,
+    SCOPES,
+    UNTESTED_REASONS,
+)
 from hypertopos.scoring import POOLED_GROUP, FrozenCalibration
 from hypertopos.spark._explain import Sphere, sphere_of
 from hypertopos.spark._plan import EVENT_TIMES, FIRST_EVENT, LAST_EVENT, window_days
 
+# The shared evidence vocabulary (Spark never reports ``stale``: a batch carries no
+# calibration age).
+OK, DRIFT, _STALE, UNTESTED, WINDOW_MISMATCH = CALIBRATION_STATUSES
+TOO_FEW_ROWS, SCORED_WITH_POPULATION = UNTESTED_REASONS
+MARGINAL, NO_GUARANTEE = GUARANTEES
+GLOBAL, GROUP, POOLED = SCOPES
+
 MIN_ROWS = 100
 """Fewest rows a test runs on: the batch, and each group's reference with ``score_per_group``."""
 WINDOW_RATIO_MIN = 0.95
-"""Shortest scored window, as a share of the calibration window, that keeps the alarm budget."""
+"""Shortest window (share of calibration window) that keeps per-row flag probability at most α."""
 WINDOW_RATIO_MAX = 1.0
 """Longest scored window, as a share of the calibration window (a 5 % longer one already fails)."""
 _COUNTS_DDL = (
@@ -87,24 +100,49 @@ def calibration_status(scored: DataFrame, like: DataFrame | Sphere) -> dict[str,
         calibration saved without it: the window is then not checked),
         ``score_axes`` (the axes of the batch's scores: ``["mahal"]``, as
         ``score`` ranks new entities), ``calibration_axes`` (the axes of the
-        ``find_anomalies`` result's own scores) and ``status``: ``"ok"``,
-        ``"drift"``, ``"window_mismatch"`` (with a ``reason``; the statistics
-        are still reported), or ``"too_few_rows"`` under 100 rows (the p-values
-        are then None), in reverse order of precedence. With
-        ``score_per_group``, ``p_distribution`` and ``p_dimensions`` are the
+        ``find_anomalies`` result's own scores), ``calibrated_at`` (when the
+        calibration was fitted, ISO 8601 UTC; None for a calibration saved
+        without it), and the verdict, in the vocabulary of
+        :mod:`hypertopos.engine.verdict`:
+
+        - ``status``, first match wins: ``"untested"`` when nothing was tested
+          (the p-values are then None), ``"window_mismatch"`` when the batch's
+          window is not 95-100 % of the calibration's (the statistics are still
+          reported, ``advice`` says what to do), ``"drift"`` when a test
+          rejects, else ``"ok"``. ``stale`` is never reported here.
+        - ``reason``, only when ``"untested"``: ``"too_few_rows"`` (under 100
+          rows; with ``score_per_group``, no group with its own reference
+          reached 100 rows) or ``"scored_with_population"`` (with
+          ``score_per_group``, every row was scored against the population, for
+          example after the group values were recoded).
+        - ``guarantee``: ``"marginal"`` (each row is flagged with probability
+          at most the budget while the population holds), ``"none"`` under
+          ``"drift"`` and whenever the window does not match, an ``"untested"``
+          batch included, which then carries the window ``advice`` too (a
+          window of another length changes the window-length dimensions, so
+          the budget no longer holds per row).
+
+        With ``score_per_group``, ``p_distribution`` and ``p_dimensions`` are the
         smallest group p-values times the number of tested groups (at most 1),
-        ``p_flag_count`` is per group only, and ``"too_few_rows"`` means that
-        no group with its own reference reached 100 rows.
+        and ``p_flag_count`` is per group only.
 
         With ``group_by`` also ``groups``, ``{group: {...}}`` with ``scope``
         (the reference ``calibration_scope`` names for the group's rows:
         ``"group"``, ``"pooled"`` for the small groups calibrated together,
-        ``"global"`` for the whole population's), ``rows``,
-        ``flagged``, ``alarm_rate``, ``p_distribution``, ``p_dimensions``,
-        ``drifted_dimensions``, ``p_flag_count`` and ``status`` (``"ok"``,
-        ``"drift"``, ``"too_few_rows"``, or ``"untested"`` for a group not
-        tested on its own), and ``drifted_groups`` (None without
-        ``score_per_group``: the groups are not tested on their own).
+        ``"global"`` for the whole population's; with ``group_by`` alone it
+        names the deviations' reference, as every score is the population's),
+        ``rows``, ``flagged``, ``alarm_rate``, ``p_distribution``,
+        ``p_dimensions``, ``drifted_dimensions``, ``p_flag_count``,
+        ``status`` (``"ok"``, ``"drift"`` or ``"untested"``), ``reason`` when
+        untested (``"scored_with_population"``: the rows were scored against
+        the population, so the group is not tested on its own; with
+        ``group_by`` alone that is every group, tested within the population
+        test; ``"too_few_rows"``: a group with its own reference under 100
+        rows) and ``guarantee`` (``"none"`` when the group drifts, whenever
+        the window does not match (also on an untested batch), and with
+        ``group_by`` alone under a population
+        ``"drift"``; else ``"marginal"``), and ``drifted_groups`` (None
+        without ``score_per_group``: the groups are not tested on their own).
 
     Raises:
         ValueError: ``scored`` has no ``dimension_values``, ``first_event``,
@@ -265,10 +303,10 @@ def count_partition(
 def _scope(calibration: FrozenCalibration, unit: str, tested: bool) -> str:
     """The ``calibration_scope`` of the rows of ``unit``, as scoring labels them."""
     if calibration.score_per_group and not tested:
-        return "global"
+        return GLOBAL
     if unit == POOLED_GROUP:
-        return "pooled"
-    return "group" if calibration.groups is not None and unit in calibration.groups else "global"
+        return POOLED
+    return GROUP if calibration.groups is not None and unit in calibration.groups else GLOBAL
 
 
 def status_from_counts(
@@ -311,7 +349,9 @@ def status_from_counts(
         # New entities carry no half states, so ``score`` ranks them on mahal alone.
         "score_axes": ["mahal"],
         "calibration_axes": list(calibration.reference.axes),
-        "status": "too_few_rows",
+        "calibrated_at": None
+        if calibration.calibrated_at is None
+        else calibration.calibrated_at.isoformat(),
     }
     refs = _references(calibration)
     dims = calibration.dims
@@ -336,7 +376,10 @@ def status_from_counts(
                 "p_dimensions": None,
                 "drifted_dimensions": [],
                 "p_flag_count": None,
-                "status": "untested" if vec is None else "too_few_rows",
+            }
+            group_status: dict[str, Any] = {
+                "status": UNTESTED,
+                "reason": SCORED_WITH_POPULATION if vec is None else TOO_FEW_ROWS,
             }
             if unit in tested:
                 p_dist, p_dims = tested[unit]
@@ -346,13 +389,29 @@ def status_from_counts(
                     p_dimensions=p_dims,
                     drifted_dimensions=drifted,
                     p_flag_count=ds.flag_count_p(f, n, refs[unit].n_fitted, calibration.percentile),
-                    status="drift" if is_drift else "ok",
                 )
+                group_status = {"status": DRIFT if is_drift else OK}
                 if is_drift:
                     out["drifted_groups"].append(unit)
+            entry.update(group_status)
             out["groups"][unit] = entry
+    mismatch = (
+        window is not None
+        and calibration_window is not None
+        and not window_matches(window, calibration_window)
+    )
+    if mismatch:
+        out["advice"] = (
+            f"the scored window spans {window} days, the calibration window "
+            f"{calibration_window} days: calibrate on a window of the same length "
+            "as the scored one"
+        )
     if not tested:
-        return out
+        own = sum(totals[u][0] for u in totals if u in units.values)
+        reason = TOO_FEW_ROWS if rows < MIN_ROWS or own else SCORED_WITH_POPULATION
+        return _with_guarantees(
+            out, UNTESTED, units.per_group, reason=reason, window_mismatch=mismatch
+        )
     # Bonferroni over the tested units: the smallest p of each test times their count.
     p_distribution = min(1.0, k * min(t[0] for t in tested.values()))
     p_dims = {d: min(1.0, k * min(t[1][d] for t in tested.values())) for d in dims}
@@ -366,19 +425,32 @@ def status_from_counts(
         else ds.flag_count_p(
             totals[None][1], totals[None][0], refs[None].n_fitted, calibration.percentile
         ),
-        status="drift" if is_drift else "ok",
     )
-    if (
-        window is not None
-        and calibration_window is not None
-        and not window_matches(window, calibration_window)
-    ):
-        out.update(
-            status="window_mismatch",
-            reason=(
-                f"the scored window spans {window} days, the calibration window "
-                f"{calibration_window} days: calibrate on a window of the same length "
-                "as the scored one"
-            ),
-        )
+    status = WINDOW_MISMATCH if mismatch else DRIFT if is_drift else OK
+    return _with_guarantees(out, status, units.per_group, window_mismatch=mismatch)
+
+
+def _with_guarantees(
+    out: dict[str, Any],
+    status: str,
+    per_group: bool,
+    reason: str | None = None,
+    *,
+    window_mismatch: bool = False,
+) -> dict[str, Any]:
+    """Set the batch's ``status``, ``reason`` (only when untested) and the guarantees.
+
+    The one exit of ``status_from_counts``, so ``reason`` is present exactly
+    when a status is ``untested``. A group's guarantee is void when it drifts,
+    under a window mismatch (every row is affected, also on an untested batch),
+    and, with ``group_by``
+    alone, when the population test that covers its rows drifts.
+    """
+    out["status"] = status
+    if status == UNTESTED:
+        out["reason"] = reason
+    out["guarantee"] = NO_GUARANTEE if status == DRIFT or window_mismatch else MARGINAL
+    for entry in (out.get("groups") or {}).values():
+        void = entry["status"] == DRIFT or window_mismatch or (not per_group and status == DRIFT)
+        entry["guarantee"] = NO_GUARANTEE if void else MARGINAL
     return out

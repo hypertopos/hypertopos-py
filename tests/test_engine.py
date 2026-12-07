@@ -745,9 +745,13 @@ def test_classify_anomalies_two_clusters():
         _anomaly("C-3", [-0.7, -0.8]),
     ]
     clusters = engine.classify_anomalies(polygons, pattern)
-    assert len(clusters) == 2
-    assert clusters[0]["count"] == 2
-    assert clusters[1]["count"] == 1
+    assert [(c["label"], c["count"]) for c in clusters] == [
+        ("missing: products", 2),
+        ("missing: stores", 1),
+    ]
+    assert clusters[0]["driver_mean"] == pytest.approx(-0.7)
+    assert clusters[0]["examples"] == ["C-1", "C-2"]
+    assert "delta" not in clusters[0]
 
 
 def test_classify_anomalies_skips_non_anomalies():
@@ -771,7 +775,7 @@ def test_classify_anomalies_skips_non_anomalies():
 
 
 def test_classify_anomalies_label_all_negative():
-    """All-negative delta → 'missing: ...' label ordered by |delta|."""
+    """Negative top driver -> 'missing: <dim>' with that one dim."""
     engine = GDSEngine(storage=None, cache=None)
     pattern = _make_pattern()  # relations: products, stores
     ts = datetime(2024, 1, 1, tzinfo=UTC)
@@ -789,11 +793,11 @@ def test_classify_anomalies_label_all_negative():
         updated_at=ts,
     )
     clusters = engine.classify_anomalies([p], pattern)
-    assert clusters[0]["label"] == "missing: products, stores"
+    assert clusters[0]["label"] == "missing: products"
 
 
 def test_classify_anomalies_label_positive_top_driver():
-    """Positive top driver → 'elevated: ...' appears first."""
+    """Positive top driver -> 'elevated: <dim>'; secondary dims do not enter the label."""
     engine = GDSEngine(storage=None, cache=None)
     pattern = _make_pattern()  # relations: products, stores
     ts = datetime(2024, 1, 1, tzinfo=UTC)
@@ -812,9 +816,8 @@ def test_classify_anomalies_label_positive_top_driver():
         updated_at=ts,
     )
     clusters = engine.classify_anomalies([p], pattern)
-    label = clusters[0]["label"]
-    assert label.startswith("elevated: products"), f"got: {label!r}"
-    assert "missing: stores" in label
+    assert clusters[0]["label"] == "elevated: products"
+    assert clusters[0]["driver_mean"] == pytest.approx(5.0)
 
 
 def test_classify_anomalies_label_display_name():
@@ -855,6 +858,101 @@ def test_classify_anomalies_label_display_name():
     )
     clusters = engine.classify_anomalies([p], pattern)
     assert "Product links" in clusters[0]["label"]
+
+
+def _scored_anomaly(bk: str, delta: list[float], score_delta: list[float] | None) -> Polygon:
+    ts = datetime(2024, 1, 1, tzinfo=UTC)
+    return Polygon(
+        primary_key=bk,
+        pattern_id="cp",
+        pattern_ver=1,
+        pattern_type="anchor",
+        scale=1,
+        delta=np.array(delta, dtype=np.float32),
+        delta_norm=float(np.linalg.norm(delta)),
+        is_anomaly=True,
+        edges=[],
+        last_refresh_at=ts,
+        updated_at=ts,
+        score_delta=None if score_delta is None else np.array(score_delta, dtype=np.float32),
+    )
+
+
+def test_classify_anomalies_calibrated_groups_by_score_dims():
+    """On a calibrated pattern the score coordinates that decided the verdict drive the label."""
+    import dataclasses
+
+    engine = GDSEngine(storage=None, cache=None)
+    pattern = dataclasses.replace(_make_pattern(), score_dims=("amount_sum", "tx_count", "gap"))
+    polygons = [
+        # raw delta says "products"; the score delta says "tx_count"
+        _scored_anomaly("C-1", [5.0, 0.0], [0.5, 3.0, -1.0]),
+        _scored_anomaly("C-2", [5.0, 0.0], [0.2, 2.0, 0.0]),
+        _scored_anomaly("C-3", [0.0, 4.0], [0.1, 0.0, -4.0]),
+    ]
+    clusters = engine.classify_anomalies(polygons, pattern)
+    assert [(c["label"], c["count"]) for c in clusters] == [
+        ("elevated: tx_count", 2),
+        ("missing: gap", 1),
+    ]
+    assert clusters[0]["driver_mean"] == pytest.approx(2.5)
+
+
+def test_classify_anomalies_calibrated_without_score_delta_uses_raw_delta():
+    """Rows without a stored score delta fall back to the raw delta for the whole batch."""
+    import dataclasses
+
+    engine = GDSEngine(storage=None, cache=None)
+    pattern = dataclasses.replace(_make_pattern(), score_dims=("amount_sum", "tx_count"))
+    polygons = [
+        _scored_anomaly("C-1", [0.0, -3.0], [4.0, 0.0]),
+        _scored_anomaly("C-2", [0.0, -2.0], None),
+    ]
+    clusters = engine.classify_anomalies(polygons, pattern)
+    assert [(c["label"], c["count"]) for c in clusters] == [("missing: stores", 2)]
+
+
+def test_classify_anomalies_zero_delta_is_no_deviation():
+    engine = GDSEngine(storage=None, cache=None)
+    clusters = engine.classify_anomalies(
+        [_scored_anomaly("C-1", [0.0, 0.0], None)], _make_pattern()
+    )
+    assert [(c["label"], c["count"], c["driver_mean"]) for c in clusters] == [
+        ("no deviation", 1, 0.0)
+    ]
+
+
+def test_driver_shares_ranks_dims_by_squared_mass():
+    from hypertopos.engine.geometry import driver_shares
+
+    m = np.array([[2.0, 0.0, 0.1], [0.0, 3.0, 0.0], [0.0, 3.0, 0.0]], dtype=np.float32)
+    # squared sums: 4, 18, 0.01 -> 18.17% / 81.79% / 0.04% (under 5%: left out)
+    assert driver_shares(m, ["a", "b", "c"]) == [
+        {"dim": "b", "pct_of_total": 81.8},
+        {"dim": "a", "pct_of_total": 18.2},
+    ]
+    assert driver_shares(np.zeros((0, 3), dtype=np.float32), ["a", "b", "c"]) == []
+    assert driver_shares(np.zeros((2, 3), dtype=np.float32), ["a", "b", "c"]) == []
+
+
+# --- Temporal slices ---
+
+
+def test_tracked_slice_dims_flags_constant_dims():
+    from hypertopos.engine.geometry import tracked_slice_dims
+
+    shapes = np.array(
+        [[0.1, 0.5, 0.0], [0.2, 0.5, 0.0], [0.0, 0.7, 0.0], [0.0, 0.7, 0.0]], dtype=np.float32
+    )
+    starts = np.array([0, 2])
+    assert tracked_slice_dims(shapes, starts).tolist() == [True, False, False]
+
+
+def test_tracked_slice_dims_empty():
+    from hypertopos.engine.geometry import tracked_slice_dims
+
+    out = tracked_slice_dims(np.zeros((0, 3), dtype=np.float32), np.zeros(0, dtype=np.intp))
+    assert out.tolist() == [False, False, False]
 
 
 # --- find_nearest ---
@@ -2127,10 +2225,8 @@ def test_anomaly_dimensions_basic():
         top_n=3,
     )
     assert len(result) == 2  # c should be filtered out
-    assert result[0]["label"] == "b"
-    assert result[0]["contribution_pct"] == pytest.approx(64.0, abs=1.0)
-    assert result[1]["label"] == "a"
-    assert result[1]["contribution_pct"] == pytest.approx(36.0, abs=1.0)
+    assert result[0] == {"dim": "b", "delta": 4.0, "pct_of_total": 64.0}
+    assert result[1] == {"dim": "a", "delta": 3.0, "pct_of_total": 36.0}
 
 
 def test_anomaly_dimensions_empty():

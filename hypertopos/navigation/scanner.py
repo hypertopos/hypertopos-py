@@ -14,7 +14,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 
-import numpy as np
+from hypertopos.engine.verdict import budget_alpha, stored_alpha
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -59,8 +59,11 @@ class ScanSourceHit:
 
     anomalous_count: int
     related_count: int
-    max_delta_norm: float
-    anomaly_intensity: float = 0.0
+    # None on graph and rule sources: they measure no geometry.
+    max_delta_norm: float | None
+    anomaly_intensity: float | None = 0.0
+    # Stored conformal_p of a direct calibrated source: the evidence behind its verdict.
+    conformal_p: float | None = None
 
 
 @dataclass
@@ -380,7 +383,8 @@ class PassiveScanner:
             score = len(per_source)
             weighted = 0.0
             for sh in per_source.values():
-                weighted += sh.anomaly_intensity
+                if sh.anomaly_intensity is not None:
+                    weighted += sh.anomaly_intensity
 
             if scoring == "count" and score < threshold:
                 continue
@@ -437,7 +441,8 @@ class PassiveScanner:
         ``anomaly_intensity`` is 1 at the anomaly boundary: ``delta_norm / θ``,
         or ``log(conformal_p) / log(alpha)`` on a calibrated pattern, where θ is
         not the boundary and ``alpha = 1 - anomaly_percentile / 100`` is the
-        alarm budget.
+        alarm budget. A calibrated row with no stored p-value has no known
+        intensity (``None``; it adds nothing to the weighted score).
         """
         filt = source.filter_expr or "is_anomaly = true"
         pattern = self._sphere.patterns[source.pattern_id]
@@ -451,10 +456,10 @@ class PassiveScanner:
             filter=filt,
         )
         theta_norm = pattern.theta_norm
-        alpha = 1.0 - pattern.anomaly_percentile / 100.0
+        alpha = budget_alpha(pattern.anomaly_percentile)
         # conformal_p is stored as float32 while is_anomaly is decided in float64;
         # rounding alpha the same way keeps a p flagged at the budget at >= 1.
-        log_alpha = math.log(float(np.float32(alpha))) if 0.0 < alpha < 1.0 else 0.0
+        log_alpha = math.log(stored_alpha(alpha)) if 0.0 < alpha < 1.0 else 0.0
         p_values = geo["conformal_p"].to_pylist() if calibrated else [None] * geo.num_rows
         result: dict[str, ScanSourceHit] = {}
         for pk, norm, p in zip(
@@ -464,12 +469,13 @@ class PassiveScanner:
             strict=False,
         ):
             dn = float(norm) if norm is not None else 0.0
+            intensity: float | None
             if not calibrated:
                 intensity = dn / theta_norm if theta_norm > 0 else 1.0
             elif log_alpha == 0.0:
                 intensity = 1.0
             elif p is None:
-                intensity = 0.0
+                intensity = None
             else:
                 # A p-value of 0 would give an infinite intensity; floor it.
                 p_clipped = min(max(float(p), sys.float_info.min), 1.0)
@@ -479,6 +485,7 @@ class PassiveScanner:
                 related_count=1,
                 max_delta_norm=dn,
                 anomaly_intensity=intensity,
+                conformal_p=float(p) if calibrated and p is not None else None,
             )
         return result
 
@@ -702,7 +709,7 @@ class PassiveScanner:
             result[pk] = ScanSourceHit(
                 anomalous_count=1,
                 related_count=0,
-                max_delta_norm=0.0,
+                max_delta_norm=None,
                 anomaly_intensity=1.0,
             )
         return result
@@ -804,7 +811,7 @@ class PassiveScanner:
             result[pk] = ScanSourceHit(
                 anomalous_count=int(anom),
                 related_count=int(nbr),
-                max_delta_norm=0.0,
+                max_delta_norm=None,
                 anomaly_intensity=float(ratio),
             )
         return result

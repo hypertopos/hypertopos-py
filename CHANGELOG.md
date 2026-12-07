@@ -7,6 +7,74 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-07
+
+### Added
+
+- `GDSNavigator.calibration_state(pattern_id)` returns the calibration contract of a pattern's verdicts: `status` (`ok`, `stale`, `drift` — the same checks as `check_alerts` — or `untested` with `reason: "too_few_rows"` when too few rows arrived since the calibration to test them), `guarantee` (`marginal` on calibrated patterns, `none` under θ), `scope` (`global` or `group`), `n_ref` and `calibrated_at` (when the reference or θ was last fitted).
+- `hypertopos.engine.verdict`: `budget_alpha`, `stable_at_alpha` and `severity`, the single verdict rule for code that thresholds stored p-values, and the one evidence vocabulary every surface (Python, MCP, Spark) uses: `CALIBRATION_STATUSES`, `UNTESTED_REASONS`, `GUARANTEES`, `SCOPES`, `SEVERITIES`, `CALIBRATION_KEYS` and `dimension_entries`.
+
+### Changed
+
+- A sphere built from a Spark result keeps the calibration's fit time, so its `calibration_state` reports the same `calibrated_at` as Spark `calibration_status`; `GDSBuilder.add_pattern` takes an optional `calibrated_at`.
+- `GDSNavigator.find_diverse_explanations`: the floor parameter `min_contribution_pct` is renamed `min_contribution_share` (a fraction, 0-1, default 0.10); `joint_contribution_pct` stays in percent (0-100).
+- `find_anomalies(include_emerging=True)` entries carry the forecast's caveats when they apply: `forecast_dims` / `forecast_theta_norm` (judged on the sliced dims only) and `stale_warning`.
+- `GDSNavigator.dead_dim_indices` applies the `dead_dim` rule of `sphere_overview` (values that do not vary), read from the pattern's stored statistics, instead of a variance check on sampled delta rows: rare-event dimensions are no longer reported dead, both surfaces name the same dimensions, and no delta rows are read.
+- A dimension the builder derives from events is named by its bare name everywhere, the name `score_dims` uses (`tx_count`, not `_d_tx_count`): `Pattern.dim_labels`, explanations, drift and every result that names a dimension. `Pattern.dim_index` accepts both forms; a bare name another dimension of the pattern already has keeps its `_d_` name.
+- One per-dimension evidence shape: `anomaly_dimensions` on polygons and `GDSEngine.anomaly_dimensions` return `{dim, z | delta, pct_of_total}`, and `explain_anomaly` `top_dimensions` give `pct_of_total` in percent (0-100) like Spark `explain`. `z` is the rank-Gaussian coordinate of a calibrated pattern, `delta` the stored standardised deviation of a pattern flagged by θ; dimensions under 5 % of the evidence are left out of `anomaly_dimensions`.
+- Polygons and `explain_anomaly` of a pattern flagged by θ no longer carry `conformal_p`: the stored value is the row's in-sample tail fraction of `delta_norm`, not the p-value its verdict was decided on. `composite_risk` lists such patterns in `per_pattern` with `excluded: "flagged_by_theta"` and combines only calibrated p-values.
+- `trace_root_cause` grades every node on the one severity scale `normal < low < medium < high < extreme` (contagion at 0.75 or more is `extreme`, not `critical`; a `medium` explanation stays `medium`).
+- Spark `calibration_status` speaks the same vocabulary as the MCP `calibration` object: a batch or group that could not be tested reports `status: "untested"` with a `reason` (`too_few_rows`, or `scored_with_population` when its rows were scored against the whole population, e.g. recoded group values with `score_per_group`) instead of `too_few_rows` as a status; the result adds `guarantee` (`marginal`, or `none` under `drift` or `window_mismatch`) to the batch and to each group, and `calibrated_at`. A `window_mismatch` explains itself in `advice`; `reason` appears only on an untested status.
+- A saved Spark calibration records when it was fitted (`calibrated_at`); calibrations saved earlier report None.
+- `simulate_dimension_change` `top_witness_dims_after` entries are `{dim, delta, pct_of_total}`, dimensions with at least 5 % of the evidence; `find_similar_entities` `dim_mask` accepts every name `Pattern.dim_index` resolves.
+- Witness and repair sets (`GDSEngine.witness_set`, `anti_witness`) name each dimension `{dim, delta}` (`dim` is the name; the index and `label` / `delta_value` keys are gone). On a calibrated pattern, `simulate_dimension_change` `top_dimensions_after` entries add `pct_of_total`. `find_density_gaps` `dim_pairs` and an alias `cutting_plane_dimension` accept a derived dimension by its bare name or its `_d_` form, like every other dimension input.
+- `trace_root_cause` grades a counterparty at or above the 99th percentile `extreme` and at or above the 95th `high`.
+- `ScanSourceHit.max_delta_norm` is `None` on graph and points sources, which measure no geometry (it was `0.0`).
+
+### Fixed
+
+- `π9_attract_drift` / `find_drifting_entities` leaves an entity's opening window (its first active window after silent windows, which covers only part of its span) out of the drift metrics when at least two active windows remain, so accounts that opened the same way no longer share one early endpoint.
+- `π9_attract_drift` / `find_drifting_entities` also leaves out an entity's last active window when it ends after the last event the temporal windows were built from (only part of that window holds data), under the same two-window guard, so accounts active to the end of the data no longer share one late endpoint; `solid_forecast` (`get_solid` / `dive_solid`) and `drift_forecast` do not extrapolate from that window. The build records the time of the last event per pattern as `temporal_data_end` in sphere.json, and the stale-forecast check measures against it; spheres built without it keep the window.
+- `get_solid` / `dive_solid` with a time range mark windows without events as inactive and do not forecast from them; activity is judged over the entity's whole history.
+- `sphere_overview` reports `dead_dim` on every pattern and every dimension for dimensions whose spread is at the scale floor and whose values do not vary (a calibrated score dimension: its score reference is flat), with advice that says whether the dimension affects the verdict or only the `delta_norm`-based tools. A dimension at the floor whose values vary is reported as `below_scale_floor` instead: not dead (a calibrated score still ranks it), but too small in scale for the `delta_norm`-based tools, with advice to rescale the column.
+- `composite_risk`, `combine_anomaly_pvalues` and `investigate_entity` give `reliability_flags` on a calibrated pattern by the same rule as `find_anomalies`: the dominant dimension is the one `explain_anomaly` ranks first (they named a different dimension, taken from the shape-space delta the verdict does not use).
+- `π9_attract_drift` / `find_drifting_entities` accept the bare dimension names they return in `dimension_diffs` for `rank_by_dimension` (they rejected them).
+- `sphere_overview` reports a property column that is present on every row or on none as `dead_dim`, and the `dead_dimensions` of `find_clusters`, `get_centroid_map` and `contrast_populations` name it again: property flags are judged at their own scale floor.
+- `get_solid` / `dive_solid` forecast `current_is_anomaly` is the stored verdict on every pattern, so it agrees with `base_polygon.is_anomaly` on grouped and mixture θ patterns.
+- `find_anomalies(include_emerging=True)` uses the same forecast as `get_solid`: active windows only, a partial last window left out, the present judged by the stored verdict.
+- `combine_anomaly_pvalues(weights=…)` raises on the old `delta_norm` detector name instead of giving the pattern's own detector weight 0.
+- Spark `calibration_status` reports `guarantee` `none` and the window `advice` on an `untested` batch whose window does not match the calibration window.
+- `hypertopos sphere validate` warns only on `drift` and `stale` calibrations, not on `untested` ones, so `--strict` passes on a pattern with too few rows to test.
+- Forecast staleness (`stale_forecast_warning`, reliability forced to `low`) is measured against the population's latest data instead of today's date, so forecasts on historical data are no longer all marked stale.
+- `find_drifting_entities` no longer labels an entity `normalizing` when its drift passes the population centre and ends further out than it started; such a drift is `deteriorating`.
+- `sphere_overview` `dim_quality_warnings` audit only the pattern's own dims (columns outside the pattern no longer raise `sparse_dim`); on calibrated patterns, which rank each score dim, kind-tag and z-score advice (`sparse_dim`, `negative_space`, `dominant_dim_mass`, `kind_mismatch`) is no longer reported and `dead_dim` covers score dims only.
+- `theta_sensitivity` reports `theta_std` and `anomaly_count_std` as `null` instead of `0.0` when no bootstrap ran (the build-time default), including for calibration epochs stored earlier.
+- The calibration object reports `status: "untested"` when rows were written since the calibration but too few for the drift checks, and `guarantee: "none"` under `drift` or once rows were written after a reference calibrated in sample; mixture patterns report `scope: "group"` with their smallest component as `n_ref`.
+- `check_alerts` runs the calibration checks on patterns without cached geometry statistics, so their alerts always match the calibration status.
+- `classify_detector_consensus` and `consensus_classification`: the pattern's own detector votes "anomalous" exactly when the entity is flagged, instead of comparing its p-value with `anomaly_threshold`; a flagged entity is no longer reported as borderline.
+- Every population count of anomalous entities (`find_anomalies` total, `anomaly_summary`, `sphere_overview` rate, `compare_branches`) follows the stored `is_anomaly`, including patterns with a per-group θ, where counts used to follow the population θ.
+- Explanations no longer call an entity "normal" when its p-value is exactly at the alarm budget or its distance is exactly at θ; on patterns with a per-group θ they are taken against the entity's own group θ. Witness and repair sets treat an entity exactly at θ as anomalous.
+- `assess_false_positive` perturbs the alarm budget around the stored p-value on calibrated patterns (it perturbed θ, which does not decide that verdict, and called flagged entities likely false positives) and the entity's own group θ on per-group patterns.
+- `simulate_dimension_change` recomputes a per-group pattern's verdict with the entity's group statistics, and keeps an unchanged entity exactly at θ flagged.
+- Calibrated patterns carry no θ-based evidence: `anomaly_summary` drops `theta_norm` and the θ-relative distribution, `sphere_overview` drops `theta_norm`, `calibration_health` and `theta_sensitivity_summary`, event-rate divergence alerts cite the anchor's `conformal_p`, and solid reputation and temporal persistence are not reported. `sphere_overview` no longer returns `anomaly_rate_source`; `anomaly_rate` is null on an empty pattern.
+- Reading an entity returns the stored delta, distance and verdict it was judged on, instead of recomputing the delta against the population statistics and re-checking it against the population θ; on patterns with a per-group θ the explanation, witness and repair sets now use the entity's own delta and group θ.
+- On patterns with a per-group θ, group lookups match the build's group keys for integer columns with nulls, `assess_false_positive`, solid reputation and the certainty boundary band use the entity's group θ, and `calibration_state` reports `scope: group` with the smallest group's size.
+- `assess_false_positive` returns an `unknown` verdict for a calibrated entity with no stored p-value.
+- `hypertopos sphere validate` warns (and `--strict` fails) on any pattern whose calibration status is `drift` or `stale`, calibrated patterns included.
+- `passive_scan` reports a null intensity, not 0, for a calibrated entity with no p-value.
+- `find_calibration_influencers` refuses patterns with a per-group θ or mixture components (`gmm_n_components`), whose verdicts the population leave-one-out cannot reproduce.
+- Documentation states the guarantee for rows scored after calibration as it is: each later row is flagged with probability at most α while the population does not move, not a cap on the share flagged in a batch.
+- On patterns with mixture components (`gmm_n_components`), explanations, witness and repair sets, `simulate_dimension_change`, `assess_false_positive`, solid reputation and the certainty boundary band use the θ and statistics of the component each entity was flagged in, not the population θ. The geometry stores that component in `score_group`; spheres built before this change keep the population θ for these readers until rebuilt.
+- `π9_attract_drift` measures drift between the mean of the first and the last third of an entity's active windows, over the dimensions the temporal slices follow over time; it reports `saturated_dims`, returns `reputation` / `anomaly_tenure` only on patterns without the calibrated score, and no longer returns `displacement_current`, `dimension_diffs_current` or `prop_column_changes`.
+- `temporal_untracked_dims(pattern_id)` lists the dimensions temporal slices hold constant; drift, population-compare and regime-change results leave them out.
+- `solid_forecast(solid, pattern_id)` forecasts from active slices only and, on calibrated patterns, takes the stored verdict for `current_is_anomaly` and reports the slice-norm trend without a threshold verdict.
+- `anomaly_summary` and `classify_anomalies` group anomalies by their signed top driving dimension (the calibrated score dimensions on calibrated patterns); `top_driving_dimensions` covers every anomaly.
+- Temporal centroids count an entity in a window only when one of its time-varying dimensions is active (takes effect on rebuild).
+
+### Security
+
+- `read_points(filters=...)` builds its filter as typed expressions: a column name or value can no longer change the condition (a crafted column name used to widen the match), and a non-string value is always compared as a literal.
+
 ## [0.13.1] — 2026-12-03
 
 ### Changed

@@ -93,3 +93,25 @@ def test_key_reads_work_when_the_source_keys_are_large_strings(tmp_path) -> None
 
     delete_points(Path(sphere), "people", ["O'Brien"], 1)
     assert GDSReader(sphere).read_points("people", 1)["primary_key"].to_pylist() == ["Smith"]
+
+
+def test_filter_column_name_cannot_inject_a_condition(tmp_path) -> None:
+    import pytest
+
+    reader = GDSReader(_sphere(tmp_path))
+    with pytest.raises(Exception):  # noqa: B017 - any refusal; never a widened match
+        reader.read_points("people", 1, filters={"name = 'x' OR primary_key": "Smith"})
+
+
+def test_filter_value_that_is_not_a_string_is_a_literal(tmp_path) -> None:
+    builder = GDSBuilder("nums", str(tmp_path / "sphere"))
+    builder.add_line(
+        "people",
+        pa.table({"primary_key": ["a", "b"], "name": ["x", "y"], "age": [30, 40]}),
+        key_col="primary_key",
+        source_id="t",
+        role="anchor",
+    )
+    builder.add_pattern("p", "anchor", "people", relations=[], tracked_properties=["name"])
+    reader = GDSReader(builder.build())
+    assert reader.read_points("people", 1, filters={"age": 40})["primary_key"].to_pylist() == ["b"]

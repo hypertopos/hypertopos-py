@@ -255,8 +255,8 @@ class TestCrossSurfaceAgreement:
         )
         assert exp["top_dimensions"], "build_explanation returned no top_dimensions"
         assert rf["dominant_dim"] == exp["top_dimensions"][0]["dim"]
-        assert rf["dominant_dim_share"] == pytest.approx(
-            exp["top_dimensions"][0]["pct_of_total"], abs=1e-4
+        assert 100 * rf["dominant_dim_share"] == pytest.approx(
+            exp["top_dimensions"][0]["pct_of_total"], abs=0.05
         )
 
 

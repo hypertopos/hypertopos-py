@@ -144,7 +144,7 @@ class TestTemporalCentroids:
         ds = lance.dataset(str(centroid_path))
         tbl = ds.to_table()
         rates = tbl["anomaly_rate"].to_pylist()
-        assert all(0.0 <= r <= 1.0 for r in rates)
+        assert all(r is None or 0.0 <= r <= 1.0 for r in rates)
 
     def test_centroid_vector_length_matches_dimensions(self, tmp_path):
         """Centroid vector length matches pattern dimension count."""
@@ -360,3 +360,22 @@ class TestPi12UsesCache:
         )
         assert len(result) == 1
         assert result[0]["warning"].startswith("insufficient temporal data")
+
+
+def test_centroid_without_anomaly_rate_is_stored_as_null(tmp_path):
+    """A calibrated pattern has no per-window theta verdict: null, not 0 %."""
+    from hypertopos.storage.writer import GDSWriter
+
+    GDSWriter(str(tmp_path)).write_temporal_centroids(
+        "p",
+        [
+            {
+                "window_start": datetime(2024, 1, 1),
+                "window_end": datetime(2024, 1, 2),
+                "centroid": [0.5],
+                "entity_count": 3,
+            }
+        ],
+    )
+    [row] = GDSReader(str(tmp_path)).read_temporal_centroids("p")
+    assert row["anomaly_rate"] is None

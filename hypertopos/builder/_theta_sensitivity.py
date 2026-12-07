@@ -34,6 +34,8 @@ Pure numerics: no Lance, no pyarrow, no builder state. Two surfaces:
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 DEFAULT_PERCENTILES: tuple[int, ...] = (90, 91, 92, 93, 94, 95, 96, 97, 98, 99)
@@ -45,7 +47,7 @@ CLIFF_RATIO_THRESHOLD = 1.50
 
 
 def derive_stable_band_and_cliffs(
-    theta_sensitivity: dict[str, dict[str, float]],
+    theta_sensitivity: dict[str, dict[str, float | None]],
 ) -> dict[str, object]:
     """Derive `stable_band` + `cliffs` from a `theta_sensitivity` dict.
 
@@ -110,8 +112,8 @@ def derive_stable_band_and_cliffs(
     longest_run_hi_idx = -1
     current_run_lo_idx = 0
     for i in range(len(keys) - 1):
-        lo_theta = theta_sensitivity[keys[i]]["theta_mean"]
-        hi_theta = theta_sensitivity[keys[i + 1]]["theta_mean"]
+        lo_theta = float(theta_sensitivity[keys[i]]["theta_mean"] or 0.0)
+        hi_theta = float(theta_sensitivity[keys[i + 1]]["theta_mean"] or 0.0)
         ratio = hi_theta / lo_theta if lo_theta > 0.0 else float("inf")
         if ratio >= CLIFF_RATIO_THRESHOLD:
             cliffs.append(
@@ -151,23 +153,41 @@ def derive_stable_band_and_cliffs(
     }
 
 
-def _zero_stats(percentiles: tuple[int, ...]) -> dict[str, dict[str, float]]:
+def _zero_stats(percentiles: tuple[int, ...]) -> dict[str, dict[str, float | None]]:
     return {
         f"p{p}": {
             "theta_mean": 0.0,
-            "theta_std": 0.0,
+            "theta_std": None,
             "anomaly_count_mean": 0.0,
-            "anomaly_count_std": 0.0,
+            "anomaly_count_std": None,
             "anomaly_rate": 0.0,
         }
         for p in percentiles
     }
 
 
+def uncomputed_spread_to_null(
+    theta_sensitivity: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Read a stored sweep with its never-computed spread as null.
+
+    Sweeps stored by the cheap path before it wrote null carry 0.0 for
+    ``theta_std`` / ``anomaly_count_std`` on every percentile; a bootstrap
+    sweep has a nonzero spread somewhere.
+    """
+    spread = ("theta_std", "anomaly_count_std")
+    if any(v.get(f) not in (0.0, None) for v in theta_sensitivity.values() for f in spread):
+        return theta_sensitivity
+    return {
+        k: {f: (None if f in spread else x) for f, x in v.items()}
+        for k, v in theta_sensitivity.items()
+    }
+
+
 def compute_theta_sensitivity_from_sorted(
     sorted_norms: np.ndarray,
     percentiles: tuple[int, ...] = DEFAULT_PERCENTILES,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | None]]:
     """Cheap-path percentile sweep on a pre-sorted delta_norm array.
 
     O(P) per pattern (P = len(percentiles)). No new sort, no bootstrap.
@@ -183,9 +203,9 @@ def compute_theta_sensitivity_from_sorted(
         Dict keyed by `"p<percentile>"` with per-percentile stats:
         - `theta_mean`: percentile value (linear interp, matches
           `np.percentile` default)
-        - `theta_std`: 0.0 (no bootstrap on the cheap path)
+        - `theta_std`: None (no bootstrap on the cheap path: never computed)
         - `anomaly_count_mean`: `sum(delta_norms >= theta)`
-        - `anomaly_count_std`: 0.0
+        - `anomaly_count_std`: None
         - `anomaly_rate`: `anomaly_count_mean / n`
     """
     n = len(sorted_norms)
@@ -199,13 +219,13 @@ def compute_theta_sensitivity_from_sorted(
     thetas = sorted_norms[lo] * (1.0 - frac) + sorted_norms[hi] * frac
     count_idx = np.searchsorted(sorted_norms, thetas, side="left")
     counts = (n - count_idx).astype(np.int64)
-    result: dict[str, dict[str, float]] = {}
+    result: dict[str, dict[str, float | None]] = {}
     for p, theta, count in zip(percentiles, thetas, counts, strict=True):
         result[f"p{p}"] = {
             "theta_mean": float(theta),
-            "theta_std": 0.0,
+            "theta_std": None,
             "anomaly_count_mean": float(count),
-            "anomaly_count_std": 0.0,
+            "anomaly_count_std": None,
             "anomaly_rate": float(count) / n,
         }
     return result
@@ -216,7 +236,7 @@ def compute_theta_sensitivity(
     percentiles: tuple[int, ...] = DEFAULT_PERCENTILES,
     n_bootstraps: int = DEFAULT_N_BOOTSTRAPS,
     seed: int = DEFAULT_SEED,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | None]]:
     """Percentile sweep over a delta_norm distribution.
 
     With `n_bootstraps == 0` (default) returns the cheap single-pass
@@ -254,7 +274,7 @@ def compute_theta_sensitivity(
         return compute_theta_sensitivity_from_sorted(sorted_norms, percentiles)
 
     rng = np.random.default_rng(seed)
-    result: dict[str, dict[str, float]] = {}
+    result: dict[str, dict[str, float | None]] = {}
     for p in percentiles:
         thetas = np.empty(n_bootstraps, dtype=np.float64)
         counts = np.empty(n_bootstraps, dtype=np.int64)
